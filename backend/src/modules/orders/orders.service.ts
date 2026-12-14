@@ -25,6 +25,7 @@ export class OrdersService {
       paymentMethod: PaymentMethod;
       expectedCartVersion: number;
       expectedStoreId?: string;
+      substitutionSkuIds?: string[];
     },
     key: string | undefined,
     requestId: string,
@@ -55,6 +56,11 @@ export class OrdersService {
           ? await one(tx, 'SELECT code FROM vouchers WHERE id=$1', [quote.voucher_id])
           : null;
         const pricing = await priceCart(tx, cart, quote.slot_id, voucher?.code);
+        const allowSubstitution = new Set(input.substitutionSkuIds);
+        if (
+          input.substitutionSkuIds?.some((id) => !pricing.items.some((item) => item.skuId === id))
+        )
+          fail('UNKNOWN_CART_ITEM', 'Sản phẩm cho phép thay thế phải thuộc giỏ hàng.', 422);
         if (pricing.pricingVersion !== quote.pricing_version)
           fail('PRICE_CHANGED', 'Giá hoặc khuyến mãi đã đổi. Vui lòng lấy báo giá mới.');
         const orderId = randomUUID();
@@ -104,7 +110,7 @@ export class OrdersService {
           );
           if (!balance) fail('OUT_OF_STOCK', 'Sản phẩm vừa hết hàng.', 409, { skuId: item.skuId });
           await tx.query(
-            'INSERT INTO order_items(order_id,sku_id,sku_code,name,unit_price,quantity,line_total,original_unit_price) VALUES($1,$2,$3,$4,$5,$6,$7,$8)',
+            'INSERT INTO order_items(order_id,sku_id,sku_code,name,unit_price,quantity,line_total,original_unit_price,allow_substitution) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9)',
             [
               order.id,
               item.skuId,
@@ -114,6 +120,7 @@ export class OrdersService {
               item.quantity,
               item.lineTotal,
               item.originalUnitPrice,
+              allowSubstitution.has(item.skuId),
             ],
           );
           await tx.query(
@@ -190,7 +197,7 @@ export class OrdersService {
           [orderId, actor.id, actor.is_admin],
         ),
       );
-      return orderView(tx, order);
+      return orderView(tx, order, actor.id !== order.user_id);
     });
   }
   cancel(

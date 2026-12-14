@@ -23,6 +23,7 @@ import { AccessGate, Empty, ErrorBox, Loading, PageTitle } from '@/components/ui
 import { useSelectedVoucher, VoucherPicker } from '@/features/promotions/voucher-picker';
 import { ProductPrice } from '@/components/product-price';
 import { cartItemNeedsAttention } from '@/lib/cart';
+import { CheckoutProgress } from './checkout-progress';
 
 export function CheckoutView() {
   const { store, user, cart } = useShop();
@@ -32,8 +33,18 @@ export function CheckoutView() {
 function CheckoutForm() {
   const shop = useShop(),
     router = useRouter();
-  const slots = useResource<Slot[]>(shop.store ? `/stores/${shop.store.id}/slots` : null);
+  const [suggestedSlot, setSuggestedSlot] = useState('');
+  const [slotSort, setSlotSort] = useState('occupancy');
+  useEffect(() => {
+    const params = new URLSearchParams(window.location.search);
+    setSuggestedSlot(params.get('slot') ?? '');
+    setSlotSort(params.get('sort') === 'prep' ? 'prep' : 'occupancy');
+  }, []);
+  const slots = useResource<Slot[]>(
+    shop.store ? `/stores/${shop.store.id}/slots${suggestedSlot ? '?sort=' + slotSort : ''}` : null,
+  );
   const selectedVoucher = useSelectedVoucher();
+  const [substitutionSkuIds, setSubstitutionSkuIds] = useState<string[]>([]);
   const [slotId, setSlotId] = useState(''),
     [received, setQuote] = useState<{ value: Quote; slotId: string; voucherCode: string } | null>(
       null,
@@ -56,6 +67,11 @@ function CheckoutForm() {
       ? received.value
       : null;
   const blockedCart = shop.cart?.items.some(cartItemNeedsAttention);
+  const paymentUnavailable = quote?.onlinePaymentAvailable === false && quote.totals.total > 0;
+  useEffect(() => {
+    if (suggestedSlot && slots.data?.some((s) => s.id === suggestedSlot && s.available > 0))
+      setSlotId((previous) => previous || suggestedSlot);
+  }, [slots.data, suggestedSlot]);
   useEffect(() => {
     setQuote(null);
   }, [shop.voucherCode]);
@@ -83,7 +99,8 @@ function CheckoutForm() {
     }
   }
   async function placeOrder() {
-    if (!quote || !shop.store || !shop.cart || (blockedCart && !uncertain)) return;
+    if (!quote || !shop.store || !shop.cart || paymentUnavailable || (blockedCart && !uncertain))
+      return;
     setBusy(true);
     setError(null);
     try {
@@ -96,6 +113,7 @@ function CheckoutForm() {
           paymentMethod,
           expectedCartVersion: shop.cart.version,
           expectedStoreId: shop.store.id,
+          ...(substitutionSkuIds.length ? { substitutionSkuIds } : {}),
         },
       });
       shop.notice(
@@ -109,11 +127,20 @@ function CheckoutForm() {
       shop.setVoucherCode('');
       void shop.refreshCart().catch(() => {});
     } catch (e) {
-      setError(e);
-      if (!(e instanceof ApiError) || e.status === 0 || e.status >= 500) setUncertain(true);
-      else {
-        setQuote(null);
+      if (e instanceof ApiError && e.code === 'PAYMENT_UNAVAILABLE') {
+        setQuote((previous) =>
+          previous?.value.id === quote.id
+            ? { ...previous, value: { ...previous.value, onlinePaymentAvailable: false } }
+            : previous,
+        );
         setUncertain(false);
+      } else {
+        setError(e);
+        if (!(e instanceof ApiError) || e.status === 0 || e.status >= 500) setUncertain(true);
+        else {
+          setQuote(null);
+          setUncertain(false);
+        }
       }
     } finally {
       setBusy(false);
@@ -125,7 +152,6 @@ function CheckoutForm() {
     <AccessGate>
       <div className="container retail-checkout-page retail-order-checkout-page">
         <PageTitle
-          eyebrow="SẮP XONG RỒI"
           title="Hẹn giờ nhận hàng"
           subtitle="Cửa hàng sẽ soạn sẵn để bạn chỉ việc ghé nhận."
           action={
@@ -135,6 +161,9 @@ function CheckoutForm() {
             </Link>
           }
         />
+        {!!shop.cart?.items.length && (
+          <CheckoutProgress current={quote && (!expired || uncertain) ? 2 : 1} />
+        )}
         <ErrorBox error={shop.cartError} retry={() => void shop.refreshCart().catch(() => {})} />
         {shop.store && !shop.cart ? (
           !shop.cartError && <Loading />
@@ -229,7 +258,13 @@ function CheckoutForm() {
                   </span>
                   <div>
                     <h2>Phương thức thanh toán</h2>
-                    <p>Chọn khoản thanh toán ban đầu</p>
+                    <p>
+                      {quote?.zaloPayEnvironment && quote.totals.total > 0
+                        ? quote.zaloPayEnvironment === 'sandbox'
+                          ? 'Thanh toán qua ZaloPay thử nghiệm'
+                          : 'Thanh toán qua ZaloPay'
+                        : 'Chọn khoản thanh toán ban đầu'}
+                    </p>
                   </div>
                 </div>
                 <div
@@ -299,6 +334,30 @@ function CheckoutForm() {
                   </div>
                 ))}
               </div>
+              <details className="form-stack">
+                <summary>Nếu cửa hàng thiếu món</summary>
+                <small>
+                  Mặc định giữ đúng sản phẩm. Chọn các món cửa hàng có thể đề xuất thay thế. Bạn sẽ
+                  duyệt từng đề xuất.
+                </small>
+                {shop.cart.items.map((item) => (
+                  <label className="row" key={item.skuId}>
+                    <input
+                      type="checkbox"
+                      disabled={busy || uncertain}
+                      checked={substitutionSkuIds.includes(item.skuId)}
+                      onChange={(e) =>
+                        setSubstitutionSkuIds(
+                          e.target.checked
+                            ? [...substitutionSkuIds, item.skuId]
+                            : substitutionSkuIds.filter((id) => id !== item.skuId),
+                        )
+                      }
+                    />
+                    Cho phép đề xuất thay {item.name}
+                  </label>
+                ))}
+              </details>
 
               <VoucherPicker
                 preview={selectedVoucher}
@@ -311,7 +370,7 @@ function CheckoutForm() {
                   Có sản phẩm cần điều chỉnh. <Link href="/gio-hang">Kiểm tra giỏ hàng</Link>
                 </p>
               )}
-              {(!quote || (expired && !uncertain)) && (
+              {(!quote || (expired && !uncertain && !paymentUnavailable)) && (
                 <button
                   className="button wide retail-quote-button"
                   disabled={!slotId || busy || uncertain || blockedCart}
@@ -351,27 +410,46 @@ function CheckoutForm() {
                       </div>
                     </div>
                   )}
-                  <small>
-                    {uncertain
-                      ? 'Chưa xác định được kết quả đặt đơn. Hãy kiểm tra lại giao dịch.'
-                      : expired
-                        ? 'Báo giá đã hết hạn. Hãy cập nhật báo giá để tiếp tục.'
-                        : `Báo giá còn ${Math.max(0, Math.ceil((new Date(quote.expiresAt).getTime() - now) / 1000))} giây.`}
-                  </small>
-                  <button
-                    className="button wide retail-primary-cta"
-                    disabled={busy || ((expired || blockedCart) && !uncertain)}
-                    onClick={() => void placeOrder()}
-                  >
-                    {busy
-                      ? 'Đang xử lý…'
-                      : uncertain
-                        ? 'Kiểm tra lại giao dịch'
-                        : paymentMethod === 'PAY_AT_PICKUP'
-                          ? `Đặt đơn & tiếp tục thanh toán cọc ${money(payment?.amountDueNow)}`
-                          : `Đặt đơn & tiếp tục thanh toán ${money(payment?.amountDueNow)}`}
-                    <ArrowRight size={17} />
-                  </button>
+                  {paymentUnavailable ? (
+                    <>
+                      <p className="warning-note" role="status">
+                        ShopGo tạm thời chưa nhận thanh toán online. Đơn chưa được tạo và giỏ hàng
+                        của bạn vẫn được lưu.
+                      </p>
+                      <button
+                        type="button"
+                        className="button wide retail-quote-button"
+                        disabled={busy || blockedCart}
+                        onClick={() => void getQuote()}
+                      >
+                        Kiểm tra lại thanh toán
+                      </button>
+                    </>
+                  ) : (
+                    <>
+                      <small>
+                        {uncertain
+                          ? 'Chưa xác định được kết quả đặt đơn. Hãy kiểm tra lại giao dịch.'
+                          : expired
+                            ? 'Báo giá đã hết hạn. Hãy cập nhật báo giá để tiếp tục.'
+                            : `Báo giá còn ${Math.max(0, Math.ceil((new Date(quote.expiresAt).getTime() - now) / 1000))} giây.`}
+                      </small>
+                      <button
+                        className="button wide retail-primary-cta"
+                        disabled={busy || ((expired || blockedCart) && !uncertain)}
+                        onClick={() => void placeOrder()}
+                      >
+                        {busy
+                          ? 'Đang xử lý…'
+                          : uncertain
+                            ? 'Kiểm tra lại giao dịch'
+                            : paymentMethod === 'PAY_AT_PICKUP'
+                              ? `Đặt đơn & tiếp tục thanh toán cọc ${money(payment?.amountDueNow)}`
+                              : `Đặt đơn & tiếp tục thanh toán ${money(payment?.amountDueNow)}`}
+                        <ArrowRight size={17} />
+                      </button>
+                    </>
+                  )}
                 </>
               ) : (
                 <div className="info-note retail-quote-note">

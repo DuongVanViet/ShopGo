@@ -9,37 +9,39 @@ import {
   CalendarDays,
   Carrot,
   CheckCircle2,
+  ChevronDown,
   Clock3,
   Egg,
   Grid2X2,
   Leaf,
   MapPin,
   Milk,
-  PackageCheck,
   Percent,
   Plus,
   RotateCcw,
   Search,
   SlidersHorizontal,
-  ShoppingBag,
   Store as StoreIcon,
-  Tag,
   Wheat,
 } from 'lucide-react';
 import { useShop } from '@/store/shop';
 import { useResource } from '@/hooks/use-resource';
-import { api, query } from '@/lib/api';
+import { query } from '@/lib/api';
 import { isCustomerUser } from '@/lib/access';
 import type { Category, Page, Product, Store } from '@/types';
-import { GroceryArt, productKind } from '@/components/product-art';
+import { productKind } from '@/components/product-art';
 import { ProductVisual } from '@/components/product-visual';
 import { Empty, ErrorBox, Loading, Modal } from '@/components/ui';
 import { StorePicker, StorePickerDialog } from '@/components/store-picker';
 import { FavoriteToggle } from '@/features/favorites/favorite-toggle';
 import { favoriteKey, useFavorites } from '@/features/favorites/use-favorites';
 import { StoreOffers } from './store-offers';
+import { StockAlert } from './stock-alert';
+import { LotPurchase } from './lot-purchase';
 import { StoreReviews } from '@/features/reviews/store-reviews';
 import { ProductPrice } from '@/components/product-price';
+import { HomeHero } from './home-hero';
+import { ProductCard } from './product-card';
 
 type SearchScope = 'auto' | 'all' | 'store';
 type StoreDestination = 'san-pham' | 'uu-dai';
@@ -71,6 +73,8 @@ export function Catalog() {
     [selected, setSelected] = useState<Product | null>(null);
   const [storeDestination, setStoreDestination] = useState<StoreDestination | null>(null);
   const [scrollTarget, setScrollTarget] = useState<StoreDestination | null>(null);
+  const [filtersOpen, setFiltersOpen] = useState(false);
+  const filterCount = Number(Boolean(category)) + Number(onlyStock);
   const activeSearchScope = shop.store && searchScope !== 'all' ? 'store' : 'all';
   useEffect(() => {
     if (!scrollTarget) return;
@@ -181,22 +185,12 @@ export function Catalog() {
       return;
     }
     const offerStore = productStore(product, shop.store);
-    if (!shop.store || !offerStore || offerStore.id !== shop.store.id) {
-      if (offerStore) await enterProductStore(offerStore.id);
-      return;
-    }
+    if (!offerStore) return;
+    if (activeSearchScope === 'all') setSearchScope('all');
     setBusy(true);
     try {
-      const cart = await shop.refreshCart();
-      if (!cart) return;
-      const quantity = (cart.items.find((item) => item.skuId === product.id)?.quantity ?? 0) + 1;
-      await api(`/cart/items/${product.id}`, {
-        method: 'PUT',
-        token: shop.token,
-        body: { storeId: shop.store.id, quantity, expectedVersion: cart.version },
-      });
-      await shop.refreshCart();
-      shop.notice(`Đã thêm ${product.name} vào giỏ.`);
+      if (await shop.addOneToCart(offerStore.id, product.id))
+        shop.notice(`Đã thêm ${product.name} vào giỏ của ${offerStore.name}.`);
     } catch (error) {
       shop.notice(error instanceof Error ? error.message : 'Chưa thêm được sản phẩm.', true);
     } finally {
@@ -206,52 +200,7 @@ export function Catalog() {
   const icons = [Carrot, Beef, Egg, Wheat, Milk];
   return (
     <div className="container home shopgo-retail-home">
-      <section className="shopgo-retail-hero">
-        <div className="shopgo-retail-hero-copy">
-          <p className="shopgo-retail-kicker">ĐẶT HÀNG SIÊU THỊ ONLINE</p>
-          <h1>
-            Chọn hàng trước
-            <span>Đến lấy sau</span>
-          </h1>
-          <p>
-            Mua sắm nhanh chóng, không cần xếp hàng, tránh đông người và chủ động thời gian của bạn.
-          </p>
-          <div className="shopgo-retail-hero-points" aria-label="Lợi ích ShopGo">
-            <span>
-              <CheckCircle2 size={18} /> Đặt hàng nhanh
-            </span>
-            <span>
-              <Clock3 size={18} /> Nhận đúng hẹn
-            </span>
-            <span>
-              <PackageCheck size={18} /> Không xếp hàng
-            </span>
-          </div>
-          <a href="#san-pham" className="button shopgo-retail-hero-action">
-            <ShoppingBag size={19} /> Đặt hàng ngay <ArrowRight size={17} />
-          </a>
-        </div>
-        <div
-          className="shopgo-retail-hero-media"
-          role="img"
-          aria-label="Khách hàng đặt trước thực phẩm và đến siêu thị nhận hàng"
-        >
-          <GroceryArt />
-          <div className="shopgo-retail-floating-card card-order">
-            <ShoppingBag size={20} />
-            <span>Đặt hàng online</span>
-            <CheckCircle2 size={16} />
-          </div>
-          <div className="shopgo-retail-floating-card card-time">
-            <Clock3 size={21} />
-            <span>Chọn giờ lấy hàng</span>
-          </div>
-          <div className="shopgo-retail-floating-card card-pickup">
-            <MapPin size={21} />
-            <span>Đến điểm lấy hàng</span>
-          </div>
-        </div>
-      </section>
+      <HomeHero onOffers={() => openStoreSection('uu-dai')} />
 
       <section
         className={`shopgo-retail-shop-tools${isCustomerUser(shop.user) ? '' : ' without-picker'}`}
@@ -438,13 +387,14 @@ export function Catalog() {
       <section className="catalog shopgo-retail-catalog" id="san-pham" tabIndex={-1}>
         <div className="catalog-heading shopgo-retail-catalog-heading">
           <div>
-            <p className="eyebrow">MUA SẮM TẠI SHOPGO</p>
             <h2>Hôm nay, bạn cần gì?</h2>
           </div>
-          <p>
+          <p role="status">
             {products.data
               ? `${products.data.items.length} sản phẩm đang hiển thị`
-              : 'Đang tải sản phẩm'}
+              : products.error
+                ? 'Chưa tải được sản phẩm'
+                : 'Đang tải sản phẩm'}
             {activeSearchScope === 'store' && shop.store
               ? ` tại ${shop.store.name}`
               : ' từ tất cả cửa hàng'}
@@ -456,67 +406,94 @@ export function Catalog() {
               <SlidersHorizontal size={19} />
               <strong>Bộ lọc sản phẩm</strong>
             </div>
-            <div className="category-menu" aria-label="Danh mục sản phẩm">
-              <h3>Danh mục</h3>
+            <button
+              type="button"
+              className="catalog-filter-toggle"
+              aria-expanded={filtersOpen}
+              aria-controls="catalog-filter-fields"
+              onClick={() => setFiltersOpen(!filtersOpen)}
+            >
+              <SlidersHorizontal size={18} /> Bộ lọc sản phẩm
+              {filterCount > 0 && <span>{filterCount}</span>}
+              <ChevronDown size={17} />
+            </button>
+            <div
+              className="catalog-filter-fields"
+              id="catalog-filter-fields"
+              data-expanded={filtersOpen}
+            >
+              <label className="shopgo-mobile-category-filter">
+                Danh mục sản phẩm
+                <select
+                  value={category}
+                  onChange={(event) => {
+                    setCategory(event.target.value);
+                    setCursor('');
+                  }}
+                >
+                  <option value="">Tất cả danh mục</option>
+                  {categories.data?.map((item) => (
+                    <option key={item.id} value={item.id}>
+                      {item.name}
+                    </option>
+                  ))}
+                </select>
+              </label>
+              <div className="category-menu" aria-label="Danh mục sản phẩm">
+                <h3>Danh mục</h3>
+                <button
+                  className={!category ? 'active' : ''}
+                  aria-pressed={!category}
+                  onClick={() => {
+                    setCategory('');
+                    setCursor('');
+                  }}
+                >
+                  <Grid2X2 size={17} />
+                  Tất cả sản phẩm
+                </button>
+                {categories.data?.map((item, index) => {
+                  const Icon = icons[productKind(item.name)] ?? Grid2X2;
+                  return (
+                    <button
+                      key={item.id}
+                      className={category === item.id ? 'active' : ''}
+                      aria-pressed={category === item.id}
+                      onClick={() => {
+                        setCategory(item.id);
+                        setCursor('');
+                      }}
+                    >
+                      <Icon size={17} />
+                      {item.name}
+                    </button>
+                  );
+                })}
+              </div>
+              <div className="shopgo-retail-stock-filter">
+                <h3>Tình trạng hàng</h3>
+                <label>
+                  <input
+                    type="checkbox"
+                    checked={onlyStock}
+                    onChange={(event) => setOnlyStock(event.target.checked)}
+                  />
+                  <span>Chỉ hiển thị còn hàng</span>
+                </label>
+              </div>
               <button
-                className={!category ? 'active' : ''}
+                className="shopgo-retail-reset-filter"
+                disabled={!filterCount && !search}
                 onClick={() => {
+                  setSearch('');
+                  setDebounced('');
                   setCategory('');
+                  setOnlyStock(false);
                   setCursor('');
                 }}
               >
-                <Grid2X2 size={17} />
-                Tất cả sản phẩm
+                <RotateCcw size={16} /> Xóa tất cả bộ lọc
               </button>
-              {categories.data?.map((item, index) => {
-                const Icon = icons[productKind(item.name)] ?? Grid2X2;
-                return (
-                  <button
-                    key={item.id}
-                    className={category === item.id ? 'active' : ''}
-                    onClick={() => {
-                      setCategory(item.id);
-                      setCursor('');
-                    }}
-                  >
-                    <Icon size={17} />
-                    {item.name}
-                  </button>
-                );
-              })}
-            </div>
-            <div className="shopgo-retail-stock-filter">
-              <h3>Tình trạng hàng</h3>
-              <label>
-                <input
-                  type="checkbox"
-                  checked={onlyStock}
-                  onChange={(event) => setOnlyStock(event.target.checked)}
-                />
-                <span>Chỉ hiển thị còn hàng</span>
-              </label>
-            </div>
-            <div className="shopgo-retail-coming-filter">
-              <Tag size={18} />
-              <div>
-                <strong>Thương hiệu & khoảng giá</strong>
-                <small>Sắp ra mắt khi dữ liệu sản phẩm được bổ sung.</small>
-              </div>
-            </div>
-            <button
-              className="shopgo-retail-reset-filter"
-              onClick={() => {
-                setSearch('');
-                setCategory('');
-                setOnlyStock(false);
-              }}
-            >
-              <RotateCcw size={16} /> Xóa tất cả bộ lọc
-            </button>
-            <div className="pickup-note shopgo-retail-pickup-note">
-              <ShoppingBag size={27} strokeWidth={1.5} />
-              <h3>Đặt trước, nhận nhanh</h3>
-              <p>Chọn món và khung giờ, ShopGo sẽ chuẩn bị đơn trước khi bạn đến.</p>
             </div>
           </aside>
           <div className="shopgo-retail-product-results">
@@ -566,78 +543,19 @@ export function Catalog() {
               <div className="product-grid">
                 {products.data?.items.map((product) => {
                   const offerStore = productStore(product, shop.store);
-                  const isInsideStore = activeSearchScope === 'store' && !!offerStore;
                   return (
-                    <article
-                      className="product-card shopgo-retail-product-card"
+                    <ProductCard
                       key={`${offerStore?.id ?? 'unknown'}:${product.id}`}
-                    >
-                      {favoriteButton(product, offerStore)}
-                      <button
-                        className={`product-picture${product.imageUrl ? ' has-image' : ''}`}
-                        onClick={() => setSelected(product)}
-                        aria-label={`Xem ${product.name}`}
-                      >
-                        <ProductVisual product={product} />
-                      </button>
-                      <div className="product-info">
-                        <button className="product-name" onClick={() => setSelected(product)}>
-                          {product.name}
-                        </button>
-                        <p>
-                          {product.unit === 'piece' ? '1 đơn vị' : product.unit} · {product.code}
-                        </p>
-                        {offerStore && (
-                          <div className="product-store-line">
-                            <MapPin size={13} />
-                            <span>
-                              <span>
-                                Bán bởi <strong>{offerStore.name}</strong>
-                              </span>
-                              <small>{offerStore.address}</small>
-                            </span>
-                          </div>
-                        )}
-                        <span className={`stock-tag ${product.available <= 0 ? 'sold' : ''}`}>
-                          {product.available <= 0
-                            ? 'Tạm hết hàng'
-                            : product.available <= 5
-                              ? `Chỉ còn ${product.available}`
-                              : 'Còn hàng'}
-                        </span>
-                        {product.expiresOn && (
-                          <span className="shopgo-retail-product-expiry">
-                            <CalendarDays size={12} /> HSD {expiryLabel(product.expiresOn)}
-                          </span>
-                        )}
-                        <div className="product-bottom">
-                          <ProductPrice
-                            price={product.price}
-                            originalPrice={product.originalPrice}
-                          />
-                          {isInsideStore ? (
-                            <button
-                              className="add-button"
-                              aria-label={`Thêm ${product.name}`}
-                              disabled={busy || product.available <= 0}
-                              onClick={() => void add(product)}
-                            >
-                              <ShoppingBag size={17} />
-                              <span>Thêm vào giỏ</span>
-                            </button>
-                          ) : (
-                            <button
-                              className="visit-store-button"
-                              aria-label={`Vào cửa hàng ${offerStore?.name ?? ''} và xem sản phẩm khác`}
-                              disabled={!offerStore || busy}
-                              onClick={() => offerStore && void enterProductStore(offerStore.id)}
-                            >
-                              Xem cửa hàng & sản phẩm khác <ArrowRight size={13} />
-                            </button>
-                          )}
-                        </div>
-                      </div>
-                    </article>
+                      product={product}
+                      store={offerStore}
+                      busy={busy}
+                      onOpen={() => setSelected(product)}
+                      onVisit={() => {
+                        if (offerStore) void enterProductStore(offerStore.id);
+                      }}
+                      onAdd={() => void add(product)}
+                      favorite={favoriteButton(product, offerStore)}
+                    />
                   );
                 })}
               </div>
@@ -734,6 +652,20 @@ export function Catalog() {
               </div>
             )}
             {favoriteButton(selected, selectedProductStore, true)}
+            {selected.hasLots && selectedProductStore && (
+              <LotPurchase
+                key={selectedProductStore.id + selected.id}
+                skuId={selected.id}
+                store={selectedProductStore}
+              />
+            )}
+            {selected.available <= 0 && selectedProductStore && (
+              <StockAlert
+                key={selectedProductStore.id + selected.id}
+                storeId={selectedProductStore.id}
+                skuId={selected.id}
+              />
+            )}
             {activeSearchScope === 'store' && selectedProductStore ? (
               <button
                 disabled={busy || selected.available <= 0}

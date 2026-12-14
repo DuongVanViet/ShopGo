@@ -3,10 +3,13 @@ import { ApiBearerAuth, ApiTags } from '@nestjs/swagger';
 import { z } from 'zod';
 import { Db, one } from '../../database/db';
 import { Actor, CurrentActor } from '../../common/context';
+import { customerAccess } from '../../common/access';
 import { must } from '../../common/errors';
 import { id, parse, uuid, version } from '../../common/validation';
 import { CatalogService } from '../catalog/catalog.service';
 import { AiService, proposalInput } from './ai.service';
+import { Public } from '../auth/auth.guard';
+import { shopgoGuide } from './shopgo-guide';
 
 @ApiBearerAuth()
 @ApiTags('AI Gateway')
@@ -17,20 +20,27 @@ export class AiController {
     @Inject(CatalogService) private readonly catalog: CatalogService,
     @Inject(AiService) private readonly ai: AiService,
   ) {}
-  @Post('assistant/conversations') async conversation(
+  @Public()
+  @Get('guide/articles')
+  articles() {
+    return shopgoGuide.map(({ id, title, paragraphs, link }) => ({ id, title, paragraphs, link }));
+  }
+  @Post('assistant/conversations') @Header('Cache-Control', 'private, no-store') async conversation(
     @CurrentActor() actor: Actor,
     @Body() body: unknown,
   ) {
-    const input = parse(z.object({ storeId: uuid }).strict(), body);
-    must(
-      await one(this.db.pool, "SELECT id FROM stores WHERE id=$1 AND status='ACTIVE'", [
-        input.storeId,
-      ]),
-    );
+    const input = parse(z.object({ storeId: uuid.nullish() }).strict(), body);
+    await customerAccess(this.db.pool, actor);
+    if (input.storeId)
+      must(
+        await one(this.db.pool, "SELECT id FROM stores WHERE id=$1 AND status='ACTIVE'", [
+          input.storeId,
+        ]),
+      );
     return one(
       this.db.pool,
       'INSERT INTO conversations(user_id,store_id) VALUES($1,$2) RETURNING *',
-      [actor.id, input.storeId],
+      [actor.id, input.storeId ?? null],
     );
   }
   @Post('assistant/conversations/:id/messages') @Header('Cache-Control', 'no-store') async message(
@@ -41,8 +51,8 @@ export class AiController {
     const input = parse(
       z
         .object({
-          message: z.string().min(1).max(3000),
-          budget: z.number().int().positive().optional(),
+          message: z.string().trim().min(1).max(3000),
+          budget: proposalInput.shape.budget,
           constraints: z.array(z.string().max(200)).max(10).optional(),
         })
         .strict(),
@@ -72,14 +82,22 @@ export class AiController {
       id(proposal),
       parse(
         z
-          .object({ confirmationToken: z.string().min(32).max(256), expectedCartVersion: version })
+          .object({
+            confirmationToken: z.string().min(32).max(256),
+            expectedCartVersion: version,
+            expectedStoreId: uuid.optional(),
+          })
           .strict(),
         body,
       ),
       key,
     );
   }
-  @Get('recommendations') async recommendations(@Query() query: unknown) {
+  @Get('recommendations') async recommendations(
+    @CurrentActor() actor: Actor,
+    @Query() query: unknown,
+  ) {
+    await customerAccess(this.db.pool, actor);
     const input = parse(
       z.object({ storeId: uuid, q: z.string().max(100).optional() }).strict(),
       query,

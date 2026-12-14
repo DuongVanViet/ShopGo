@@ -3,9 +3,9 @@
 import { useState } from 'react';
 import Link from 'next/link';
 import { useRouter } from 'next/navigation';
-import { ArrowRight, MapPin } from 'lucide-react';
-import { ProductVisual } from '@/components/product-visual';
-import { ProductPrice } from '@/components/product-price';
+import { ArrowRight } from 'lucide-react';
+import { ProductCard } from '@/features/catalog/product-card';
+import { messageOf } from '@/lib/api';
 import { Empty, ErrorBox, Loading, PageTitle } from '@/components/ui';
 import { isCustomerUser } from '@/lib/access';
 import { useShop } from '@/store/shop';
@@ -22,8 +22,19 @@ export function FavoritesView() {
     setOpening(true);
     try {
       if (await shop.openStore(offer.store.id)) {
-        router.push(`/?q=${encodeURIComponent(offer.code)}&scope=store#san-pham`);
+        router.push('/?scope=store#san-pham');
       }
+    } finally {
+      setOpening(false);
+    }
+  }
+  async function add(offer: FavoriteOffer) {
+    setOpening(true);
+    try {
+      if (await shop.addOneToCart(offer.store.id, offer.id))
+        shop.notice(`Đã thêm ${offer.name} vào giỏ của ${offer.store.name}.`);
+    } catch (error) {
+      shop.notice(messageOf(error), true);
     } finally {
       setOpening(false);
     }
@@ -55,52 +66,30 @@ export function FavoritesView() {
           {!!favorites.data?.length && (
             <div className="shopgo-retail-product-results">
               <div className="product-grid">
-                {favorites.data.map((offer) => (
-                  <article
-                    className="product-card shopgo-retail-product-card"
-                    key={favoriteKey(offer)}
-                  >
-                    <FavoriteToggle
-                      name={offer.name}
-                      saved
-                      disabled={favorites.busy}
-                      onToggle={() => void favorites.toggle(offer)}
+                {favorites.data.map((offer) => {
+                  const openDetails = () =>
+                    router.push(`/cua-hang/${offer.store.id}/san-pham/${offer.id}`);
+                  return (
+                    <ProductCard
+                      key={favoriteKey(offer)}
+                      product={offer}
+                      store={offer.store}
+                      busy={opening}
+                      sellable={offer.sellable}
+                      onOpen={openDetails}
+                      onVisit={() => void visit(offer)}
+                      onAdd={() => void add(offer)}
+                      favorite={
+                        <FavoriteToggle
+                          name={offer.name}
+                          saved
+                          disabled={favorites.busy}
+                          onToggle={() => void favorites.toggle(offer)}
+                        />
+                      }
                     />
-                    <div className="product-picture">
-                      <ProductVisual product={offer} />
-                    </div>
-                    <div className="product-info">
-                      <h2 className="product-name">{offer.name}</h2>
-                      <div className="product-store-line">
-                        <MapPin size={13} aria-hidden="true" />
-                        <span>
-                          <strong>{offer.store.name}</strong>
-                          <small>{offer.store.address}</small>
-                        </span>
-                      </div>
-                      <span
-                        className={`stock-tag${offer.sellable && offer.available > 0 ? '' : ' sold'}`}
-                      >
-                        {!offer.sellable
-                          ? 'Tạm ngừng bán'
-                          : offer.available > 0
-                            ? 'Còn hàng'
-                            : 'Tạm hết hàng'}
-                      </span>
-                      <div className="product-bottom">
-                        <ProductPrice price={offer.price} originalPrice={offer.originalPrice} />
-                        <button
-                          type="button"
-                          className="visit-store-button"
-                          disabled={!offer.sellable || opening}
-                          onClick={() => void visit(offer)}
-                        >
-                          Xem tại cửa hàng <ArrowRight size={14} />
-                        </button>
-                      </div>
-                    </div>
-                  </article>
-                ))}
+                  );
+                })}
               </div>
             </div>
           )}

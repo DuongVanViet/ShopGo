@@ -1,5 +1,30 @@
 # Thiết kế agent, công cụ và kiểm soát
 
+## Mầm trên giao diện khách hàng
+
+Khách đăng nhập mở bong bóng **Mầm AI** ở góc dưới bên phải. Trong khung chat, **Tìm sản phẩm** tra món còn hàng trên toàn ShopGo, **Gợi ý món** lấy danh mục còn hàng ở cửa hàng đang chọn, **Đơn của tôi** đọc trạng thái đơn của chính khách và **Lập giỏ** mở màn hình kiểm tra danh sách theo ngân sách. Các thao tác này dùng được cả khi dịch vụ mô hình tạm ngừng.
+
+Khách có thể chào Mầm, hỏi tên hoặc tự giới thiệu khi chưa chọn cửa hàng. Mầm nhớ tên khách đã tự giới thiệu trong các lượt gần nhất của phiên trò chuyện. Sau khi chọn cửa hàng, Mầm dùng giá và tồn tại đó để lập đề xuất, rồi hiển thị giá trị thêm và tổng giỏ dự kiến để khách xác nhận. Thu gọn rồi mở lại vẫn thấy cuộc trao đổi trong cùng phiên trang. Khi đổi cửa hàng, đăng xuất hoặc tải lại trang, giao diện bắt đầu cuộc trao đổi mới.
+
+Trong bong bóng và trang **Lập giỏ**, mở **Tiện ích mua sắm · Giọng nói và ảnh** để chọn ví dụ hoặc nhập danh sách. Mỗi công cụ đọc dữ liệu bằng phiên đăng nhập của khách. Câu hỏi tự do có thể dùng Gemini hoặc dịch vụ hội thoại riêng đã cấu hình. [Hợp đồng và cấu hình backend](../../backend/AI_CONTRACT.md)
+
+| Khách muốn làm gì | Mầm xử lý thế nào |
+| --- | --- |
+| Tìm, kiểm tra tồn | “Tìm sữa tươi không đường dưới 40k” lọc theo tên và giá bán hiện tại. Mỗi kết quả có giá, số lượng và liên kết đúng cửa hàng. Nút **Tìm sản phẩm** tra trên toàn ShopGo. |
+| Tìm cửa hàng gần | “Cửa hàng nào gần tôi còn trứng gà?” mở lựa chọn dùng vị trí hoặc nhập đường, quận. Tìm trên các cửa hàng còn món, tính khoảng cách đường chim bay khi được cấp vị trí. |
+| Lập giỏ, nấu ăn | Mầm lập đề xuất theo ngân sách. “Nấu canh chua” có danh sách nguyên liệu, hướng dẫn ngắn và các món cửa hàng đang bán. Khách xem số lượng và xác nhận trước khi thêm. |
+| Tìm món thay, mua kèm | Món thay thuộc cùng danh mục ở cửa hàng. Mua kèm dựa trên những đơn đã nhận từng chứa sản phẩm khách đang có trong giỏ. Thiếu dữ liệu thì Mầm báo cho khách. |
+| Kiểm tra chế độ ăn, so sánh | Lọc theo nhãn được cửa hàng ghi riêng trong mô tả, ví dụ `Nhãn: Thuần chay; Không gluten`. Khách cần đối chiếu thành phần và cảnh báo nhiễm chéo trên bao bì. Khi so sánh, giá trên 100 g chỉ xuất hiện nếu xác định được khối lượng của một đơn vị bán. |
+| Tra đơn, lịch sử, mua lại | Mầm hiện trạng thái và khung nhận của đơn thuộc tài khoản đang đăng nhập. “Mình từng mua những món gì?” hiển thị các đơn đã nhận gần nhất, có món, ngày và tổng tiền, kèm liên kết xem chi tiết. Khách có thể hỏi tiếp “Còn tháng trước?”. “Đặt lại đơn tuần trước” mở bảng chọn món của đơn đã nhận và kiểm tra lại giá, tồn trước khi thêm. |
+| Hỏi chính sách, gửi khiếu nại | Chính sách trích từ tài liệu đã duyệt của hệ thống hoặc cửa hàng. Muốn đổi trả, khách chọn đơn và xác nhận nội dung. Quản lý xem phiếu trong **Đơn hàng → Yêu cầu hỗ trợ theo đơn**. |
+| Tìm giờ nhận | Xếp các khung còn chỗ trong bảy ngày tới theo tỷ lệ đã đặt. Nếu khách hỏi “soạn nhanh”, dùng thời gian soạn trung vị của các đơn đã nhận trong 90 ngày, theo giờ hẹn của cửa hàng, khi có ít nhất ba mẫu. |
+| Chọn voucher | So sánh tối đa năm mã riêng khách nhập trên giỏ hiện tại. Mầm chọn mã tiết kiệm nhất trong số đó, kiểm tra lại trước khi khách áp dụng. |
+| Nhắc mua định kỳ | Nếu đã mua món vào ít nhất ba ngày khác nhau, Mầm có thể gợi ý chu kỳ từ lịch sử của chính khách. Khách chỉnh chu kỳ, lưu hoặc hủy tại **Lịch đã lưu**. Worker gửi lời nhắc vào **Thông báo → Cập nhật**. |
+| Đọc hoặc chụp danh sách | Micro dùng bộ nhận giọng nói tiếng Việt hoặc tiếng Anh của trình duyệt. Nhận ảnh dùng Gemini trên backend, nhận JPEG/PNG tối đa 4 MB sau khi khách bấm gửi. Cả hai điền bản nháp để khách sửa trước khi gửi vào cuộc trò chuyện. |
+| Tiếng Anh và tiếng Việt không dấu | Có thể nhập “find eggs”, “buy rice under 100k”, “sua tuoi” hoặc “nuoc mam”. Các lệnh tiếng Anh thường gặp dùng cùng công cụ danh mục và đơn hàng. Hội thoại tự do sử dụng model đã cấu hình. |
+
+Để gửi nhắc mua trong môi trường local, áp dụng migration `021_shopping_reminders.sql` và chạy worker của ShopGo. Để đọc ảnh, đặt `GEMINI_API_KEY` trong `backend/.env` và khởi động lại backend. [Tài liệu xử lý ảnh của Gemini](https://ai.google.dev/gemini-api/docs/image-understanding)
+
 ## Phân vai logic
 
 `app/agents/orchestrator.py` phân loại ý định và gọi năng lực phù hợp. Tên agent là mô-đun trách nhiệm, không yêu cầu nhiều model hoặc nhiều lời gọi cho mọi câu hỏi.

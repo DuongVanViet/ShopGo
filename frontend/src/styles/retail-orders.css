@@ -750,15 +750,51 @@ html[data-theme='dark'] .retail-order-receipt-code strong {
   }
 
   .retail-order-progress {
-    grid-template-columns: repeat(4, minmax(132px, 1fr));
-    overflow-x: auto;
-    padding-inline: 8px;
+    grid-template-columns: minmax(0, 1fr);
+    padding: 10px 16px;
   }
 
   .retail-order-progress::before {
-    right: 66px;
-    left: 66px;
-    width: 396px;
+    display: none;
+  }
+
+  .retail-order-progress-step {
+    grid-template-columns: 32px minmax(0, 1fr) auto;
+    align-items: center;
+    justify-items: start;
+    gap: 9px;
+    padding: 8px 0;
+    text-align: start;
+  }
+
+  .retail-order-progress-step:not(:last-child)::after {
+    content: '';
+    position: absolute;
+    inset: calc(50% + 16px) auto -8px 15px;
+    width: 2px;
+    background: var(--line);
+  }
+
+  .retail-order-progress-step.is-complete:not(.is-current)::after {
+    background: #08a234;
+  }
+
+  .retail-order-progress-icon {
+    width: 32px;
+    height: 32px;
+    margin: 0;
+    border-width: 2px;
+  }
+
+  .retail-order-progress-icon svg {
+    width: 17px;
+  }
+
+  .retail-order-progress-step small {
+    max-width: 14ch;
+    margin: 0;
+    color: var(--muted);
+    text-align: end;
   }
 
   .retail-order-side {

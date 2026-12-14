@@ -19,29 +19,13 @@ import {
 } from 'lucide-react';
 import { useShop } from '@/store/shop';
 import { api } from '@/lib/api';
-import { money } from '@/lib/format';
+import { money, productUnitLabel } from '@/lib/format';
 import { AccessGate, Empty, ErrorBox, Loading } from '@/components/ui';
 import { ProductArt } from '@/components/product-art';
 import { ProductPrice } from '@/components/product-price';
 import { cartItemNeedsAttention } from '@/lib/cart';
+import { CheckoutProgress } from '@/features/checkout/checkout-progress';
 import { useSelectedVoucher, VoucherPicker } from '@/features/promotions/voucher-picker';
-
-const cartUnitLabels: Record<string, string> = {
-  piece: 'Cái / đơn vị',
-  pack: 'Gói',
-  box: 'Hộp',
-  bottle: 'Chai',
-  case: 'Thùng',
-  multipack: 'Lốc',
-  kg: 'Kilogram (kg)',
-  g: 'Gram (g)',
-  l: 'Lít',
-  ml: 'Mililít',
-};
-
-function cartUnitLabel(unit: string) {
-  return cartUnitLabels[unit] ?? unit;
-}
 
 export function CartView() {
   const voucher = useSelectedVoucher();
@@ -85,6 +69,7 @@ export function CartView() {
           <ChevronRight size={15} aria-hidden="true" />
           <span>Giỏ hàng & thanh toán</span>
         </nav>
+        {!!shop.cart?.items.length && <CheckoutProgress current={0} />}
         <ErrorBox
           error={error ?? shop.cartError}
           retry={() => {
@@ -118,7 +103,7 @@ export function CartView() {
                     <ShoppingCart size={24} />
                   </span>
                   <div>
-                    <h2>Giỏ hàng của bạn</h2>
+                    <h1>Giỏ hàng của bạn</h1>
                     <p>
                       {shop.cart.items.length} sản phẩm · {shop.store?.name}
                     </p>
@@ -148,7 +133,7 @@ export function CartView() {
                       <div className="retail-cart-copy">
                         <h3>{item.name}</h3>
                         <small>
-                          {cartUnitLabel(item.unit)} · {item.code}
+                          {productUnitLabel(item.unit)} · {item.code}
                         </small>
                         <div className="retail-unit-price">
                           <ProductPrice price={item.price} originalPrice={item.originalPrice} />
@@ -315,8 +300,8 @@ export function CartView() {
                   </Link>
                 )}
                 <p className="retail-secure-note">
-                  <ShieldCheck size={15} /> Giá, voucher và tồn kho được backend xác nhận trước khi
-                  đặt.
+                  <ShieldCheck size={15} /> Bạn sẽ được kiểm tra giá cuối cùng trước khi xác nhận
+                  đơn.
                 </p>
               </section>
             </aside>

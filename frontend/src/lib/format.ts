@@ -1,4 +1,19 @@
 import type { OrderStatus } from '@/types';
+const unitLabels: Record<string, string> = {
+  piece: 'Cái / đơn vị',
+  pack: 'Gói',
+  box: 'Hộp',
+  bottle: 'Chai',
+  case: 'Thùng',
+  multipack: 'Lốc',
+  kg: 'Kilogram (kg)',
+  g: 'Gram (g)',
+  l: 'Lít',
+  ml: 'Mililít',
+};
+export function productUnitLabel(unit: string) {
+  return unitLabels[unit] ?? unit;
+}
 export const money = (amount = 0) =>
   new Intl.NumberFormat('vi-VN', {
     style: 'currency',
@@ -36,6 +51,7 @@ export const statuses: Record<OrderStatus, string> = {
   EXPIRED: 'Đã hết hạn',
 };
 export const paymentLabels: Record<string, string> = {
+  BALANCE_DUE: 'Còn chênh lệch trả tại quầy',
   UNPAID: 'Chưa thu tiền',
   PENDING: 'Chờ thanh toán',
   PARTIALLY_PAID: 'Đã thanh toán cọc',

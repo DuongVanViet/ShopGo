@@ -15,6 +15,7 @@ export async function createApp() {
     logger: process.env.NODE_ENV === 'test' ? false : ['log', 'warn', 'error'],
   });
   const env = app.get<Env>(ENV);
+  if (env.TRUST_REVERSE_PROXY === 'true') app.set('trust proxy', 1);
   const productImageDirectory = resolve(env.UPLOAD_DIR, 'products');
   const avatarDirectory = resolve(env.UPLOAD_DIR, 'avatars');
   mkdirSync(productImageDirectory, { recursive: true });

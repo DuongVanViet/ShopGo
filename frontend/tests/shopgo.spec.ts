@@ -1,9 +1,14 @@
 import { test, expect, type Browser, type Page } from '@playwright/test';
 import { choosePickupStore, pickupStoreButton } from './store-picker';
 
+async function openDemoSignIn(page: Page) {
+  await page.goto('/huong-dan');
+  await page.getByText('Thử quy trình bằng tài khoản mẫu', { exact: true }).click();
+  await page.getByRole('button', { name: 'Chọn tài khoản mẫu', exact: true }).click();
+}
+
 async function login(page: Page, role: string) {
-  await page.getByRole('link', { name: 'Đăng nhập', exact: true }).click();
-  await page.getByRole('button', { name: 'Dùng tài khoản mẫu', exact: true }).click();
+  await openDemoSignIn(page);
   await page.getByRole('dialog').getByRole('button', { name: role, exact: true }).click();
   await expect(page.getByRole('dialog')).not.toBeVisible();
   const landing =
@@ -156,6 +161,16 @@ test('catalog uses live products and remains usable on mobile', async ({ page })
   await page.screenshot({ path: 'test-results/storefront-desktop.png', fullPage: true });
   await page.setViewportSize({ width: 390, height: 844 });
   await expect(pickupStoreButton(page)).toBeVisible();
+  const filterToggle = page.getByRole('button', { name: 'Bộ lọc sản phẩm' });
+  await expect(filterToggle).toHaveAttribute('aria-expanded', 'false');
+  await filterToggle.click();
+  await page.getByLabel('Chỉ hiển thị còn hàng').check();
+  await filterToggle.click();
+  await expect(filterToggle).toContainText('1');
+  await filterToggle.click();
+  await page.getByRole('button', { name: 'Xóa tất cả bộ lọc' }).click();
+  await expect(page.getByLabel('Chỉ hiển thị còn hàng')).not.toBeChecked();
+  await filterToggle.click();
   expect(
     await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth + 1),
   ).toBe(true);
@@ -178,6 +193,7 @@ test('unavailable backend is explicit and does not fabricate products', async ({
 test('checkout, employee chat, QR chat deletion, verified review and inventory', async ({
   browser,
 }) => {
+  test.setTimeout(150000);
   test.skip(
     process.env.E2E_ALLOW_MUTATIONS !== '1',
     'Requires explicit E2E_ALLOW_MUTATIONS=1 and a local test database.',
@@ -191,8 +207,7 @@ test('checkout, employee chat, QR chat deletion, verified review and inventory',
     const page = await context.newPage();
     await page.goto('/');
     if (role === 'Khách hàng') {
-      await page.getByRole('link', { name: 'Đăng nhập', exact: true }).click();
-      await page.getByRole('button', { name: 'Dùng tài khoản mẫu', exact: true }).click();
+      await openDemoSignIn(page);
       await page
         .getByLabel('Số điện thoại', { exact: true })
         .fill(`+849${String(Date.now()).slice(-8)}`);
@@ -241,17 +256,64 @@ test('checkout, employee chat, QR chat deletion, verified review and inventory',
     await customer.getByRole('button', { name: 'Tiếp tục thanh toán', exact: true }).click();
     await customer.getByRole('button', { name: 'Thanh toán mô phỏng', exact: true }).click();
     await expect(customer.locator('.badge').first()).toContainText('Đã xác nhận');
+    const manager = await account('Quản lý');
+    await manager.getByRole('button', { name: 'Tồn kho', exact: true }).click();
+    await manager.getByLabel('Tìm tồn kho').fill(name);
+    await manager
+      .getByRole('row')
+      .filter({ hasText: name })
+      .getByRole('button', { name: 'Vị trí kệ và lô' })
+      .click();
+    const shelf = manager.getByRole('dialog', { name: 'Vị trí kệ và lô hàng' });
+    await shelf.getByLabel('Khu vực').fill('Khu trái cây');
+    await shelf.getByLabel('Dãy', { exact: true }).fill('Dãy B');
+    await shelf.getByLabel('Kệ hoặc ô').fill('Kệ 3');
+    await shelf.getByRole('button', { name: 'Lưu vị trí kệ' }).click();
+    await expect(manager.getByText('Đã cập nhật kho.', { exact: true })).toBeVisible();
+    await shelf.getByRole('button', { name: 'Đóng' }).click();
     const picker = await account('Soạn hàng');
     await picker
       .locator('.ops-card')
       .filter({ hasText: orderId.slice(0, 8).toUpperCase() })
       .getByRole('button', { name: 'Nhận soạn đơn này', exact: true })
       .click();
+    await expect(picker.getByText('Khu trái cây → Dãy B → Kệ 3')).toBeVisible();
+    await picker.getByRole('button', { name: 'Báo chênh lệch', exact: true }).click();
+    await picker.getByLabel('Số lượng còn tốt thực đếm tại cửa hàng').fill('4');
+    await picker.getByLabel('Ghi chú kiểm đếm').fill('Kiểm đếm lại táo trên kệ');
+    const jpeg = await picker.evaluate(() => {
+      const canvas = document.createElement('canvas');
+      canvas.width = canvas.height = 24;
+      return canvas.toDataURL('image/jpeg').split(',')[1];
+    });
+    await picker.getByLabel('Ảnh hiện trường').setInputFiles({
+      name: 'kiem-dem.jpg',
+      mimeType: 'image/jpeg',
+      buffer: Buffer.from(jpeg, 'base64'),
+    });
+    await picker.getByRole('button', { name: 'Gửi quản lý' }).click();
+    await expect(picker.getByText('Đã gửi số đếm cho quản lý duyệt.')).toBeVisible();
+    await manager.getByRole('button', { name: 'Báo chênh lệch', exact: true }).click();
+    await manager
+      .locator('article')
+      .filter({ hasText: name })
+      .getByRole('button', { name: 'Xem ảnh hiện trường' })
+      .click();
+    await expect(manager.getByRole('img', { name: 'Ảnh kiểm đếm tại cửa hàng' })).toBeVisible();
+    await manager
+      .locator('article')
+      .filter({ hasText: name })
+      .getByRole('button', { name: 'Duyệt điều chỉnh tồn' })
+      .click();
+    await expect(manager.getByText('Đã xử lý báo cáo.')).toBeVisible();
     await picker.getByLabel(`Mã hàng ${name}`, { exact: true }).fill(barcode);
     await picker.getByRole('button', { name: 'Xác nhận món', exact: true }).click();
     await expect(
       picker.getByRole('button', { name: 'Đã kiểm tra, sẵn sàng nhận', exact: true }),
     ).toBeEnabled();
+    await picker.getByLabel('Vị trí chờ nhận', { exact: true }).fill('A3');
+    await picker.getByRole('button', { name: 'Thêm nhóm túi' }).click();
+    await picker.getByLabel('Vị trí chờ nhận', { exact: true }).last().fill('Tủ M2');
     await picker.getByRole('button', { name: 'Đã kiểm tra, sẵn sàng nhận', exact: true }).click();
     await expect(
       picker.locator('.info-note').filter({ hasText: 'Đơn đã sẵn sàng.' }),
@@ -261,6 +323,8 @@ test('checkout, employee chat, QR chat deletion, verified review and inventory',
       customer.getByRole('heading', { name: 'Mã nhận túi của bạn', exact: true }),
     ).toBeVisible();
     const token = await customer.getByTestId('pickup-token').textContent();
+    await customer.getByRole('button', { name: 'Tôi đã đến' }).click();
+    await expect(customer.getByText(/Quầy đã nhận thông báo bạn đến/)).toBeVisible();
     expect(token?.length).toBeGreaterThan(32);
     await expect(
       customer.getByRole('heading', { name: 'Đánh giá cửa hàng', exact: true }),
@@ -294,6 +358,13 @@ test('checkout, employee chat, QR chat deletion, verified review and inventory',
     await customer.screenshot({ path: 'test-results/order-chat-mobile.png' });
 
     const counter = await account('Quầy nhận');
+    const arrivals = counter
+      .locator('section')
+      .filter({ has: counter.getByRole('heading', { name: 'Khách đang chờ' }) })
+      .last();
+    const waitingOrder = arrivals.getByText(new RegExp(orderId.slice(0, 8), 'i'));
+    await expect(waitingOrder).toBeVisible();
+    await expect(arrivals.getByText('1 túi lạnh · Tủ M2')).toBeVisible();
     await counter.getByLabel('Mã nhận hàng', { exact: true }).fill(token!);
     await counter.getByRole('button', { name: 'Kiểm tra đơn hàng', exact: true }).click();
     await expect(
@@ -304,6 +375,11 @@ test('checkout, employee chat, QR chat deletion, verified review and inventory',
     await expect(
       counter.getByRole('heading', { name: 'Đã bàn giao thành công!', exact: true }),
     ).toBeVisible();
+    await expect(waitingOrder).toHaveCount(0);
+    await counter.getByRole('button', { name: 'Bàn giao ca', exact: true }).click();
+    await counter.getByLabel('Lưu ý cho ca sau').fill('Đã đối chiếu tiền quầy');
+    await counter.getByRole('button', { name: 'Chốt và bàn giao ca' }).click();
+    await expect(counter.getByText(/Ca trước ·/)).toBeVisible();
     await customer.bringToFront();
     await expect(
       chat.getByText('Cuộc trò chuyện đã kết thúc. Tin nhắn đã được xóa.'),
@@ -347,7 +423,6 @@ test('checkout, employee chat, QR chat deletion, verified review and inventory',
     await expect(publicReviews.getByText('Khách đã nhận hàng', { exact: true })).toBeVisible();
     await customer.screenshot({ path: 'test-results/store-reviews-mobile.png' });
     await publicReviews.getByRole('button', { name: 'Đóng', exact: true }).click();
-    const manager = await account('Quản lý');
     await manager.getByRole('button', { name: 'Tin nhắn', exact: true }).click();
     await expect(manager.getByText('Chưa có cuộc trò chuyện.')).toBeVisible();
     await manager.getByRole('button', { name: 'Đánh giá', exact: true }).click();
@@ -359,10 +434,46 @@ test('checkout, employee chat, QR chat deletion, verified review and inventory',
     await manager.getByLabel('Tìm tồn kho', { exact: true }).fill(name);
     const row = manager.getByRole('row').filter({ hasText: name });
     await expect(row).toBeVisible();
-    await expect(row.getByRole('cell').nth(1)).toHaveText('4');
+    await expect(row.getByRole('cell').nth(1)).toHaveText('3');
     await expect(row.getByRole('cell').nth(2)).toHaveText('0');
-    await expect(row.getByRole('cell').nth(3)).toHaveText('4');
+    await expect(row.getByRole('cell').nth(3)).toHaveText('3');
     await manager.screenshot({ path: 'test-results/manager-inventory.png', fullPage: true });
+    await row.getByRole('button', { name: 'Vị trí kệ và lô' }).click();
+    await shelf.getByText('Thêm lô hàng', { exact: true }).click();
+    await shelf.getByLabel('Nguồn hàng').selectOption('ON_HAND');
+    await shelf.getByLabel('Mã lô', { exact: true }).fill('TAO-A1');
+    await shelf
+      .getByLabel('Hạn sử dụng của lô')
+      .fill(new Date(Date.now() + 4 * 86400000).toISOString().slice(0, 10));
+    await shelf.getByLabel('Số lượng của lô').fill('1');
+    await shelf.getByLabel('Giá giảm riêng').fill('18000');
+    await shelf.getByRole('button', { name: 'Lưu lô hàng' }).click();
+    await expect(shelf.getByText(/Lô TAO-A1 · Hạn/)).toBeVisible();
+    await shelf.getByRole('button', { name: 'Đóng' }).click();
+    await customer.getByRole('link', { name: 'Đơn của tôi', exact: true }).click();
+    await customer
+      .locator('.retail-order-card')
+      .filter({ hasText: orderId.slice(0, 8).toUpperCase() })
+      .click();
+    await customer.getByRole('button', { name: 'Mua lại tại cửa hàng này' }).click();
+    const reorder = customer.getByRole('dialog', { name: 'Mua lại tại cửa hàng này' });
+    await expect(reorder.getByRole('checkbox', { name: /TAO-A1/ })).toBeChecked();
+    await expect(reorder.getByText(/Thêm 1 × 18.000/)).toBeVisible();
+    await reorder.getByRole('button', { name: 'Thêm món đã chọn vào giỏ' }).click();
+    await expect(customer).toHaveURL(/\/gio-hang$/);
+    await expect(customer.locator('.retail-cart-copy')).toContainText('TAO-A1');
+    await customer.getByRole('link', { name: 'ShopGo trang chủ' }).click();
+    await customer.getByLabel('Tìm sản phẩm', { exact: true }).fill(name);
+    await customer.getByRole('button', { name, exact: true }).click();
+    const lotDialog = customer.getByRole('dialog', { name, exact: true });
+    await lotDialog.getByLabel('Số lượng muốn mua').fill('2');
+    await lotDialog.getByRole('button', { name: 'Xem lô và giá' }).click();
+    // The discounted unit is already in the cart from buy-again.
+    await expect(lotDialog.getByText(/Tổng 50.000/)).toBeVisible();
+    await lotDialog.getByRole('button', { name: 'Thêm các lô đã chọn vào giỏ' }).click();
+    await expect(customer).toHaveURL(/\/gio-hang$/);
+    await expect(customer.locator('.retail-cart-copy').filter({ hasText: 'TAO-A1' })).toBeVisible();
+    await customer.getByRole('link', { name: 'ShopGo trang chủ' }).click();
     await customer.route('**/api/v1/cart?*', (route) => route.abort());
     await customer.bringToFront();
     await customer.getByRole('link', { name: /Giỏ hàng/ }).click();

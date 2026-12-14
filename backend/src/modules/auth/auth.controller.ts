@@ -4,6 +4,7 @@ import {
   Delete,
   Get,
   HttpCode,
+  Header,
   Inject,
   Patch,
   Post,
@@ -18,14 +19,86 @@ import { AuthService } from './auth.service';
 import { Public } from './auth.guard';
 import { CurrentActor, Actor, ApiRequest } from '../../common/context';
 import { parse, uuid } from '../../common/validation';
-import { loginSchema, registerSchema, updateProfileSchema } from './auth.dto';
+import {
+  emailSchema,
+  emailVerificationSchema,
+  phoneSchema,
+  passwordSchema,
+  loginSchema,
+  registerSchema,
+  updateProfileSchema,
+} from './auth.dto';
+import { PasswordRecoveryService } from './password-recovery.service';
+import { EmailOtpService } from './email-otp.service';
 import { AvatarUpload, MAX_AVATAR_BYTES } from './auth.service';
 
 @ApiTags('Auth')
 @ApiBearerAuth()
 @Controller()
 export class AuthController {
-  constructor(@Inject(AuthService) private readonly auth: AuthService) {}
+  constructor(
+    @Inject(AuthService) private readonly auth: AuthService,
+    @Inject(PasswordRecoveryService) private readonly recovery: PasswordRecoveryService,
+    @Inject(EmailOtpService) private readonly emailOtp: EmailOtpService,
+  ) {}
+
+  @Public()
+  @Get('auth/registration-options')
+  @Header('Cache-Control', 'no-store')
+  registrationOptions() {
+    return { emailRegistrationAvailable: this.emailOtp.canRegisterWithEmail };
+  }
+
+  @Public()
+  @Post('auth/email-otp/request')
+  @HttpCode(202)
+  @Header('Cache-Control', 'no-store')
+  requestEmailOtp(@Body() body: unknown, @Req() req: ApiRequest) {
+    const input = parse(
+      z.object({ email: emailSchema, purpose: z.enum(['REGISTER', 'LOGIN']) }).strict(),
+      body,
+    );
+    return this.emailOtp.request(input.email, input.purpose, req.ip ?? 'unknown');
+  }
+
+  @Public()
+  @Post('auth/email-otp/login')
+  @HttpCode(200)
+  @Header('Cache-Control', 'no-store')
+  loginWithEmailOtp(@Body() body: unknown, @Req() req: ApiRequest) {
+    return this.auth.emailLogin(parse(emailVerificationSchema, body), req.ip ?? 'unknown');
+  }
+
+  @Public()
+  @Post('auth/password-reset/request')
+  @HttpCode(202)
+  @Header('Cache-Control', 'no-store')
+  requestReset(@Body() body: unknown, @Req() req: ApiRequest) {
+    const input = parse(
+      z.object({ identifier: z.union([emailSchema, phoneSchema]) }).strict(),
+      body,
+    );
+    return this.recovery.request(input.identifier, req.ip ?? 'unknown');
+  }
+  @Public()
+  @Post('auth/password-reset/confirm')
+  @HttpCode(200)
+  @Header('Cache-Control', 'no-store')
+  confirmReset(@Body() body: unknown, @Req() req: ApiRequest) {
+    const input = parse(
+      z
+        .object({ challengeId: uuid, code: z.string().regex(/^\d{6}$/), password: passwordSchema })
+        .strict(),
+      body,
+    );
+    return this.recovery.confirm(
+      input.challengeId,
+      input.code,
+      input.password,
+      req.ip ?? 'unknown',
+      req.requestId,
+    );
+  }
   @Public()
   @Post('auth/register')
   register(@Body() body: unknown, @Req() req: ApiRequest) {

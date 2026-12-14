@@ -13,6 +13,8 @@ export interface Category {
   ownerStoreId?: string | null;
 }
 export interface Product {
+  hasLots?: boolean;
+  lotParentId?: string | null;
   id: string;
   code: string;
   name: string;
@@ -97,6 +99,7 @@ export interface Cart {
   items: CartItem[];
 }
 export interface Slot {
+  typicalPrepMinutes?: number | null;
   id: string;
   startsAt: string;
   endsAt: string;
@@ -122,6 +125,8 @@ export interface PaymentBreakdown {
   remainingAmount: number;
 }
 export interface Quote {
+  onlinePaymentAvailable?: boolean;
+  zaloPayEnvironment?: 'sandbox' | 'production';
   id: string;
   cartVersion: number;
   expiresAt: string;
@@ -150,6 +155,13 @@ export interface StoreReview {
 }
 
 export interface OrderItem {
+  parentBarcode?: string | null;
+  zone?: string | null;
+  aisle?: string | null;
+  bin?: string | null;
+  lotCode?: string | null;
+  expiresOn?: string | null;
+  allowSubstitution?: boolean;
   originalUnitPrice?: number | null;
   id: string;
   skuId: string;
@@ -161,7 +173,29 @@ export interface OrderItem {
   lineTotal: number;
   barcode: string | null;
 }
+export interface BagLocation {
+  kind: 'AMBIENT' | 'CHILLED' | 'FROZEN';
+  quantity: number;
+  location: string;
+}
 export interface Order {
+  pickerId?: string | null;
+  bags?: BagLocation[];
+  arrivedAt?: string | null;
+  checkoutTotal?: number | null;
+  substitutions?: {
+    id: string;
+    itemId: string;
+    oldName: string;
+    oldQuantity: number;
+    oldAmount: number;
+    quantity: number;
+    name: string;
+    unitPrice: number;
+    previousTotal: number;
+    proposedTotal: number;
+    status: 'PENDING' | 'ACCEPTED' | 'DECLINED' | 'WITHDRAWN';
+  }[];
   voucherCode?: string | null;
   id: string;
   code: string;
@@ -198,6 +232,10 @@ export interface Order {
   refunds?: { id: string; amount: number; status: string }[];
 }
 export interface Inventory {
+  price: number;
+  active: boolean;
+  offerVersion: number;
+  waitingCustomers?: number;
   id: string;
   skuId: string;
   code: string;

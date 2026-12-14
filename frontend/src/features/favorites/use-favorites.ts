@@ -9,7 +9,16 @@ import type { Product, Store } from '@/types';
 
 export type FavoriteOffer = Pick<
   Product,
-  'id' | 'name' | 'code' | 'unit' | 'price' | 'originalPrice' | 'available' | 'imageUrl'
+  | 'id'
+  | 'name'
+  | 'code'
+  | 'unit'
+  | 'price'
+  | 'originalPrice'
+  | 'available'
+  | 'imageUrl'
+  | 'hasLots'
+  | 'lotParentId'
 > & { store: Store; sellable: boolean };
 
 export function favoriteKey(offer: FavoriteOffer) {

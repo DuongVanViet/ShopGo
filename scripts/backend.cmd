@@ -15,6 +15,7 @@ if not defined NPM_ARGS (
   exit /b 1
 )
 set "PORTABLE_NODE=%~dp0..\.tools\node-v22.14.0-win-x64"
+if /I "%TASK%"=="worker" if not defined NODE_EXTRA_CA_CERTS if exist "%~dp0..\.tools\resend-windows-root.pem" set "NODE_EXTRA_CA_CERTS=%~dp0..\.tools\resend-windows-root.pem"
 if exist "%PORTABLE_NODE%\node.exe" set "PATH=%PORTABLE_NODE%;%PATH%"
 where npm.cmd >nul 2>nul
 if errorlevel 1 (

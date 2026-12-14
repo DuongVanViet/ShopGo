@@ -1,8 +1,11 @@
 import { Inject, Injectable } from '@nestjs/common';
 import { storePriceFields } from '../catalog/store-price';
+import { allocateByExpiry, familyOffers } from '../catalog/lot-stock';
 import { Db, one, rows, Tx } from '../../database/db';
 import { Actor } from '../../common/context';
-import { expected } from '../../common/access';
+import { customerAccess, expected } from '../../common/access';
+import { idempotent } from '../../common/idempotency';
+import { hash, canonical } from '../../common/crypto';
 import { fail, must } from '../../common/errors';
 import { ENV, Env } from '../../config/env';
 import { priceCart } from './pricing';
@@ -27,6 +30,58 @@ export class CartService {
         [actor.id, storeId],
       ),
     );
+  }
+  allocateLots(
+    actor: Actor,
+    sku: string,
+    input: { storeId: string; quantity: number; confirmation?: string },
+    key?: string,
+  ) {
+    return this.db.tx(async (tx) => {
+      await customerAccess(tx, actor);
+      const plan = async () => {
+        const cart = await this.active(tx, actor, input.storeId);
+        const root = must(
+          await one(
+            tx,
+            'SELECT coalesce(lot_parent_id,sku_id) AS id FROM store_skus WHERE store_id=$1 AND sku_id=$2',
+            [input.storeId, sku],
+          ),
+        );
+        const stock = await familyOffers(tx, input.storeId, [root.id], cart.id);
+        const allocation = allocateByExpiry(stock, input.quantity);
+        const { remaining } = allocation;
+        const items = allocation.items.map(({ skuId, name, expiresOn, quantity, price }) => ({
+          skuId,
+          name,
+          expiresOn,
+          quantity,
+          price,
+        }));
+        if (remaining) fail('OUT_OF_STOCK', 'Các lô còn hạn không đủ số lượng yêu cầu.');
+        const confirmation = hash(canonical({ cartId: cart.id, version: cart.version, items }));
+        if (input.confirmation) {
+          if (input.confirmation !== confirmation)
+            fail('LOT_PLAN_CHANGED', 'Giá, tồn hoặc giỏ hàng đã đổi. Hãy xem lại các lô.');
+          for (const item of items)
+            await tx.query(
+              'INSERT INTO cart_items(cart_id,sku_id,quantity) VALUES($1,$2,$3) ON CONFLICT(cart_id,sku_id) DO UPDATE SET quantity=cart_items.quantity+excluded.quantity',
+              [cart.id, item.skuId, item.quantity],
+            );
+          await tx.query('UPDATE carts SET version=version+1,updated_at=now() WHERE id=$1', [
+            cart.id,
+          ]);
+        }
+        return {
+          items,
+          confirmation,
+          total: items.reduce((sum, i) => sum + i.price * i.quantity, 0),
+        };
+      };
+      return input.confirmation
+        ? idempotent(tx, actor.id, 'cart.lots:' + input.storeId + ':' + sku, key, input, plan)
+        : plan();
+    });
   }
   async view(tx: Tx, cart: any) {
     return {
@@ -119,6 +174,10 @@ export class CartService {
       return {
         ...quote,
         ...deposit,
+        onlinePaymentAvailable: this.env.PAYMENT_MODE !== 'disabled',
+        ...(this.env.PAYMENT_MODE === 'zalopay'
+          ? { zaloPayEnvironment: this.env.ZALOPAY_ENV }
+          : {}),
         paymentOptions: quotePaymentOptions(pricing.totals.total),
       };
     });

@@ -48,6 +48,10 @@ export async function releaseOrder(
   requestId: string,
   reason: string,
 ) {
+  await tx.query(
+    "UPDATE order_substitutions SET status='WITHDRAWN', decided_at=now() WHERE order_id=$1 AND status='PENDING'",
+    [order.id],
+  );
   const reservations = await rows(
     tx,
     "SELECT * FROM inventory_reservations WHERE order_id=$1 AND status IN ('ACTIVE','COMMITTED') ORDER BY sku_id FOR UPDATE",
@@ -101,6 +105,7 @@ export async function paymentDetails(tx: Pick<Tx, 'query'>, order: any) {
       `SELECT
     (SELECT COALESCE(sum(amount),0) FROM payment_attempts WHERE order_id=$1 AND status='PAID')::bigint AS online_paid,
     (SELECT COALESCE(sum(amount),0) FROM counter_collections WHERE order_id=$1)::bigint AS cash_paid,
+    (SELECT min(proposed_total) FROM order_substitutions WHERE order_id=$1 AND status='ACCEPTED') AS lowest_total,
     (SELECT COALESCE(sum(r.amount),0) FROM refunds r JOIN payment_attempts p ON p.id=r.payment_attempt_id WHERE p.order_id=$1 AND r.status='SUCCEEDED')::bigint AS refunded,
     (SELECT COALESCE(sum(r.amount),0) FROM refunds r JOIN payment_attempts p ON p.id=r.payment_attempt_id WHERE p.order_id=$1 AND r.status IN ('REQUESTED','PROCESSING'))::bigint AS pending`,
       [order.id],
@@ -111,8 +116,21 @@ export async function paymentDetails(tx: Pick<Tx, 'query'>, order: any) {
   const retained = onlineRetained + totals.cash_paid;
   const cancelled = order.status === 'CANCELLED' || order.status === 'EXPIRED';
   const closed = cancelled || order.status === 'COMPLETED';
+  const requiredDeposit = Math.min(
+    order.deposit_amount,
+    totals.lowest_total ?? order.total,
+    order.total,
+  );
   let status: string;
   if (!cancelled && retained >= order.total) status = 'PAID';
+  else if (
+    !closed &&
+    order.checkout_total != null &&
+    (order.payment_method === 'ONLINE' ||
+      (onlineRetained >= requiredDeposit &&
+        (requiredDeposit < order.deposit_amount || order.deposit_amount === 0)))
+  )
+    status = 'BALANCE_DUE';
   else if (!closed && order.deposit_amount > 0 && retained >= order.deposit_amount)
     status = 'PARTIALLY_PAID';
   else if (totals.pending > 0) status = 'REFUND_PENDING';
@@ -125,29 +143,59 @@ export async function paymentDetails(tx: Pick<Tx, 'query'>, order: any) {
     status,
     onlineRetained,
     cashPaid: totals.cash_paid,
+    requiredDeposit,
     amountPaid: paid,
     amountRefunded: totals.refunded,
     amountRemaining: closed ? 0 : Math.max(order.total - retained, 0),
   };
 }
-export async function orderView(tx: Pick<Tx, 'query'>, order: any) {
+export async function orderView(tx: Pick<Tx, 'query'>, order: any, staff = false) {
   const payment = await paymentDetails(tx, order);
   return {
     ...order,
+    ...(staff
+      ? {
+          pickerId:
+            (
+              await one(
+                tx,
+                "SELECT picker_id FROM picking_assignments WHERE order_id=$1 AND status='ACTIVE'",
+                [order.id],
+              )
+            )?.picker_id ?? null,
+          bags: await rows(
+            tx,
+            'SELECT kind,quantity,location FROM pickup_bags WHERE order_id=$1 ORDER BY position',
+            [order.id],
+          ),
+        }
+      : {}),
     paymentStatus: payment.status,
     amountPaid: payment.amountPaid,
     amountRefunded: payment.amountRefunded,
     amountRemaining: payment.amountRemaining,
     canCollectCash:
       order.status === 'READY' &&
-      order.payment_method === 'PAY_AT_PICKUP' &&
+      (order.payment_method === 'PAY_AT_PICKUP' || order.checkout_total != null) &&
       payment.amountRemaining > 0 &&
       payment.cashPaid === 0 &&
-      payment.onlineRetained >= order.deposit_amount,
+      payment.onlineRetained >= payment.requiredDeposit,
+    substitutions: await rows(
+      tx,
+      'SELECT id,item_id,old_name,old_quantity,old_amount,name,quantity,unit_price,previous_total,proposed_total,status FROM order_substitutions WHERE order_id=$1 ORDER BY created_at,id',
+      [order.id],
+    ),
     items: await rows(
       tx,
-      'SELECT i.*,s.barcode FROM order_items i JOIN skus s ON s.id=i.sku_id WHERE i.order_id=$1 ORDER BY i.id',
-      [order.id],
+      staff
+        ? `SELECT i.*,s.barcode,coalesce(ss.shelf_zone,p.shelf_zone) AS zone,coalesce(ss.shelf_aisle,p.shelf_aisle) AS aisle,coalesce(ss.shelf_bin,p.shelf_bin) AS bin,
+             ss.lot_code,coalesce(parent.barcode,parent.code) AS parent_barcode,to_char(ss.expires_on,'YYYY-MM-DD') AS expires_on
+             FROM order_items i JOIN skus s ON s.id=i.sku_id JOIN store_skus ss ON ss.sku_id=s.id AND ss.store_id=$2
+             LEFT JOIN store_skus p ON p.sku_id=ss.lot_parent_id AND p.store_id=ss.store_id
+             LEFT JOIN skus parent ON parent.id=p.sku_id
+             WHERE i.order_id=$1 ORDER BY zone NULLS LAST,aisle NULLS LAST,bin NULLS LAST,ss.expires_on NULLS LAST,s.name,i.id`
+        : 'SELECT i.*,s.barcode FROM order_items i JOIN skus s ON s.id=i.sku_id WHERE i.order_id=$1 ORDER BY i.id',
+      staff ? [order.id, order.store_id] : [order.id],
     ),
     slot: await one(tx, 'SELECT id,starts_at,ends_at FROM fulfillment_slots WHERE id=$1', [
       order.slot_id,

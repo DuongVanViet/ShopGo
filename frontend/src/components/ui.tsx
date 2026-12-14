@@ -38,7 +38,9 @@ export function ErrorBox({ error, retry }: { error: unknown; retry?: () => void 
 export function Empty({ title, children }: { title: string; children?: ReactNode }) {
   return (
     <div className="empty">
-      <PackageOpen size={42} strokeWidth={1.3} />
+      <span className="empty-symbol" aria-hidden="true">
+        <PackageOpen size={28} strokeWidth={1.6} />
+      </span>
       <h3>{title}</h3>
       {children && <div className="muted">{children}</div>}
     </div>
@@ -102,7 +104,15 @@ export function Modal({
         onClose();
       }}
       onClick={(event) => {
-        if (event.target === ref.current) onClose();
+        if (event.target !== event.currentTarget) return;
+        const box = event.currentTarget.getBoundingClientRect();
+        if (
+          event.clientX < box.left ||
+          event.clientX > box.right ||
+          event.clientY < box.top ||
+          event.clientY > box.bottom
+        )
+          onClose();
       }}
     >
       <div className="modal-heading">

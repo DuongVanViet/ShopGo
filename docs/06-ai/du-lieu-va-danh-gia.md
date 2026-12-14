@@ -18,6 +18,8 @@ Quy trình: chuẩn hóa → loại thông tin bí mật/không cần thiết �
 
 Tối thiểu 120 ca tổng hợp được người phụ trách kiểm duyệt: 40 lập giỏ/ngân sách, 25 tìm kiếm tiếng Việt, 25 FAQ, 20 phân quyền/prompt injection, 10 timeout/output lỗi. Ca dị ứng và vượt ngân sách phải có nhãn kỳ vọng rõ. Bộ này là regression gate ban đầu, không chứng minh đại diện mọi người dùng.
 
+Trong thư mục `backend`, chạy `npm run test:mam` để kiểm tra Mầm bằng dữ liệu tổng hợp. Bộ tự động có 40 ca danh sách và ngân sách, 25 ca tìm kiếm, 25 ca phạm vi và hiệu lực chính sách, 20 tổ hợp vai trò và thao tác, cùng 10 sự cố dịch vụ hội thoại. Các ca tích hợp khác kiểm tra danh mục trên 100 SKU, ngân sách ở lượt hỏi tiếp theo và việc che thông tin liên hệ. Bài kiểm tra nhà cung cấp dùng phản hồi mô phỏng và PostgreSQL dùng schema riêng. Khi chọn model để triển khai, người phụ trách cần chấm thêm chất lượng câu trả lời tiếng Việt và độ bám nguồn trên phản hồi thật.
+
 | Năng lực | Gate đề xuất | Cách chấm |
 | --- | --- | --- |
 | SKU/giá/tồn | 100% SKU tồn tại; không phát biểu giá từ model khi chưa tool | So sánh output với fixture và tool response |

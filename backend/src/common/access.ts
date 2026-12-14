@@ -2,6 +2,18 @@ import { fail, must } from './errors';
 import { Actor } from './context';
 import { one, Tx } from '../database/db';
 
+export async function customerAccess(tx: Pick<Tx, 'query'>, actor: Actor): Promise<void> {
+  if (
+    actor.is_admin ||
+    !(await one(
+      tx,
+      "SELECT 1 FROM users WHERE id=$1 AND account_type='USER' AND NOT EXISTS (SELECT 1 FROM store_memberships WHERE user_id=$1)",
+      [actor.id],
+    ))
+  )
+    fail('FORBIDDEN', 'Chức năng này dành cho tài khoản khách hàng.', 403);
+}
+
 export async function storeAccess(
   tx: Pick<Tx, 'query'>,
   actor: Actor,

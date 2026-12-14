@@ -104,13 +104,20 @@ test('cart uses the catalog product image and keeps the checkout layout responsi
   expect(desktop.document).toBeLessThanOrEqual(desktop.viewport + 1);
   expect(desktop.scrollX).toBe(0);
 
+  for (const width of [320, 360, 390, 430, 768]) {
+    await page.setViewportSize({ width, height: 844 });
+    await expect(cartImage).toBeVisible();
+    const mobile = await page.evaluate(() => ({
+      viewport: innerWidth,
+      document: document.documentElement.scrollWidth,
+    }));
+    expect(mobile.document, `Cart must fit a ${width}px screen`).toBeLessThanOrEqual(
+      mobile.viewport + 1,
+    );
+    const increase = page.getByRole('button', { name: `Tăng ${product.name}` });
+    await expect(increase).toBeInViewport();
+  }
   await page.setViewportSize({ width: 390, height: 844 });
-  await expect(cartImage).toBeVisible();
-  const mobile = await page.evaluate(() => ({
-    viewport: innerWidth,
-    document: document.documentElement.scrollWidth,
-  }));
-  expect(mobile.document).toBeLessThanOrEqual(mobile.viewport + 1);
 
   await page.route(`**/api/v1/cart/items/${product.skuId}`, (route) =>
     route.fulfill({

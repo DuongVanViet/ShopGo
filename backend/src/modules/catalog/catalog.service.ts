@@ -13,8 +13,10 @@ const accentGroups = [
   ['ỳýỵỷỹ', 'y'],
   ['đ', 'd'],
 ];
-const accentSource = accentGroups.map(([letters]) => letters).join('');
-const accentTarget = accentGroups.map(([letters, base]) => base.repeat(letters.length)).join('');
+export const accentSource = accentGroups.map(([letters]) => letters).join('');
+export const accentTarget = accentGroups
+  .map(([letters, base]) => base.repeat(letters.length))
+  .join('');
 const uuidPattern = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
 const publicStoreFields = 'id,code,name,address,timezone,status,latitude,longitude';
 const storeSearch = `($1::text IS NULL OR
@@ -118,7 +120,8 @@ export class CatalogService {
     const items = await rows(
       this.db.pool,
       `SELECT s.id,s.code,s.barcode,s.name,s.unit,p.description,p.category_id,${storePriceFields},
-      to_char(ss.expires_on,'YYYY-MM-DD') AS expires_on,ss.version,
+      to_char(ss.expires_on,'YYYY-MM-DD') AS expires_on,ss.version,ss.lot_parent_id,ss.lot_code,
+      (ss.lot_parent_id IS NOT NULL OR EXISTS(SELECT 1 FROM store_skus l WHERE l.store_id=ss.store_id AND l.lot_parent_id=ss.sku_id)) AS has_lots,
       CASE WHEN pi.storage_key IS NULL THEN NULL ELSE '/api/v1/media/products/'||pi.storage_key END AS image_url,
       b.on_hand-b.reserved AS available,b.updated_at,
       jsonb_build_object('id',st.id,'code',st.code,'name',st.name,'address',st.address,
@@ -159,7 +162,7 @@ export class CatalogService {
   }
   async products(
     storeId: string,
-    input: DiscoveryInput & { discountedOnly?: boolean },
+    input: DiscoveryInput & { discountedOnly?: boolean; useSoon?: boolean },
     skuId?: string,
   ) {
     must(
@@ -168,7 +171,8 @@ export class CatalogService {
     const items = await rows(
       this.db.pool,
       `SELECT s.id,s.code,s.barcode,s.name,s.unit,p.description,p.category_id,${storePriceFields},
-      to_char(ss.expires_on,'YYYY-MM-DD') AS expires_on,ss.version,
+      to_char(ss.expires_on,'YYYY-MM-DD') AS expires_on,ss.version,ss.lot_parent_id,ss.lot_code,
+      (ss.lot_parent_id IS NOT NULL OR EXISTS(SELECT 1 FROM store_skus l WHERE l.store_id=ss.store_id AND l.lot_parent_id=ss.sku_id)) AS has_lots,
       CASE WHEN pi.storage_key IS NULL THEN NULL ELSE '/api/v1/media/products/'||pi.storage_key END AS image_url,
       b.on_hand-b.reserved AS available,b.updated_at FROM store_skus ss
       JOIN stores st ON st.id=ss.store_id AND st.status='ACTIVE'
@@ -183,6 +187,7 @@ export class CatalogService {
         LIKE '%'||translate(lower($2),$8,$9)||'%')
       AND ($3::uuid IS NULL OR p.category_id=$3) AND (NOT $4::boolean OR b.on_hand>b.reserved)
       AND (NOT $10::boolean OR (${storePrice}) < ss.price)
+      AND (NOT $11::boolean OR (ss.expires_on <= (statement_timestamp() AT TIME ZONE st.timezone)::date+7 AND b.on_hand>b.reserved AND (${storePrice})<ss.price))
       AND ($5::uuid IS NULL OR s.id>$5) AND ($6::uuid IS NULL OR s.id=$6) ORDER BY s.id LIMIT $7`,
       [
         storeId,
@@ -195,6 +200,7 @@ export class CatalogService {
         accentSource,
         accentTarget,
         input.discountedOnly ?? false,
+        input.useSoon ?? false,
       ],
     );
     return skuId ? must(items[0]) : paginate(items, input.limit);
@@ -215,12 +221,30 @@ export class CatalogService {
       [storeId],
     );
   }
-  async slots(storeId: string, date?: string) {
+  async slots(storeId: string, date?: string, sort?: 'occupancy' | 'prep') {
+    if (sort === 'prep')
+      return rows(
+        this.db.pool,
+        `WITH durations AS (
+      SELECT o.id,extract(hour FROM (s.starts_at AT TIME ZONE st.timezone)) AS hour,
+        extract(epoch FROM(min(e.created_at) FILTER(WHERE e.to_status='READY')-min(e.created_at) FILTER(WHERE e.to_status='PICKING')))/60 AS minutes
+      FROM orders o JOIN order_events e ON e.order_id=o.id JOIN fulfillment_slots s ON s.id=o.slot_id JOIN stores st ON st.id=o.store_id
+      WHERE o.store_id=$1 AND o.status='COMPLETED' AND o.completed_at>=now()-interval '90 days' GROUP BY o.id,s.starts_at,st.timezone
+    ), typical AS (SELECT hour,round(percentile_cont(0.5) WITHIN GROUP(ORDER BY minutes))::int AS typical_prep_minutes
+      FROM durations WHERE minutes>0 GROUP BY hour HAVING count(*)>=3)
+    SELECT s.*,s.capacity-s.allocated_count AS available,t.typical_prep_minutes FROM fulfillment_slots s JOIN stores st ON st.id=s.store_id
+    LEFT JOIN typical t ON t.hour=extract(hour FROM (s.starts_at AT TIME ZONE st.timezone))
+    WHERE s.store_id=$1 AND st.status='ACTIVE' AND s.starts_at>now() AND s.starts_at<now()+interval '7 days' AND s.allocated_count<s.capacity
+    AND ($2::date IS NULL OR (s.starts_at AT TIME ZONE st.timezone)::date=$2) ORDER BY t.typical_prep_minutes NULLS LAST,s.allocated_count::numeric/nullif(s.capacity,0),s.starts_at,s.id LIMIT 100`,
+        [storeId, date ?? null],
+      );
     return rows(
       this.db.pool,
       `SELECT *,capacity-allocated_count AS available FROM fulfillment_slots WHERE store_id=$1 AND starts_at>clock_timestamp()
-      AND allocated_count<capacity AND ($2::date IS NULL OR (starts_at AT TIME ZONE 'Asia/Ho_Chi_Minh')::date=$2::date) ORDER BY starts_at LIMIT 100`,
-      [storeId, date ?? null],
+      AND allocated_count<capacity AND ($2::date IS NULL OR (starts_at AT TIME ZONE 'Asia/Ho_Chi_Minh')::date=$2::date)
+      AND (NOT $3 OR starts_at < now()+interval '7 days')
+      ORDER BY CASE WHEN $3 THEN allocated_count::numeric/nullif(capacity,0) END,starts_at,id LIMIT 100`,
+      [storeId, date ?? null, sort === 'occupancy'],
     );
   }
 }

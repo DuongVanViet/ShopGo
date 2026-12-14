@@ -125,11 +125,41 @@ test('anonymous and customer accounts only see customer navigation', async ({ pa
   await mockApp(page, customer);
   await page.goto('/');
   await expectMainNavigation(page, ['Cửa hàng', 'Đơn của tôi']);
+  await expect(page.getByRole('button', { name: 'Trò chuyện với Mầm, trợ lý ShopGo' })).toHaveCount(
+    0,
+  );
   await expect(page.getByRole('link', { name: /Giỏ hàng/ })).toBeVisible();
 
   await login(page, customer, '/');
   await expectMainNavigation(page, ['Cửa hàng', 'Đơn của tôi', 'Tin nhắn']);
+  await expect(
+    page.getByRole('button', { name: 'Trò chuyện với Mầm, trợ lý ShopGo' }),
+  ).toBeVisible();
   await expect(page.getByRole('link', { name: /Giỏ hàng/ })).toBeVisible();
+});
+
+test('mobile menu exposes account actions, theme switching and keyboard dismissal', async ({
+  page,
+}) => {
+  await mockApp(page, customer);
+  await page.setViewportSize({ width: 360, height: 800 });
+  await page.emulateMedia({ colorScheme: 'light' });
+  await page.goto('/');
+  const trigger = page.getByRole('button', { name: 'Mở menu ShopGo' });
+  await trigger.click();
+  const menu = page.getByRole('dialog', { name: 'Menu ShopGo' });
+  await expect(menu.getByRole('link', { name: 'Tạo tài khoản' })).toBeVisible();
+  await menu.getByRole('button', { name: 'Chuyển sang nền tối' }).click();
+  await expect(page.locator('html')).toHaveAttribute('data-theme', 'dark');
+  await page.keyboard.press('Escape');
+  await expect(menu).toHaveCount(0);
+  await expect(trigger).toBeFocused();
+  await login(page, customer, '/');
+  await trigger.click();
+  await expect(menu.getByRole('button', { name: 'Đăng xuất' })).toBeVisible();
+  await menu.getByRole('link', { name: 'Yêu thích' }).click();
+  await expect(page).toHaveURL(/\/yeu-thich$/);
+  await expect(menu).toHaveCount(0);
 });
 
 for (const [label, user, landing, links] of [
@@ -208,6 +238,9 @@ for (const [label, user, landing, links] of [
         .selectOption({ value: store.id });
     }
     await expectMainNavigation(page, links);
+    await expect(
+      page.getByRole('button', { name: 'Trò chuyện với Mầm, trợ lý ShopGo' }),
+    ).toHaveCount(0);
     await expect(page.getByRole('link', { name: /Giỏ hàng/ })).toHaveCount(0);
   });
 }

@@ -6,6 +6,7 @@ test('store manager creates and pauses a voucher; customer pays discounted depos
   request,
 }) => {
   test.skip(process.env.E2E_ALLOW_MUTATIONS !== '1', 'Requires local test data.');
+  test.setTimeout(150000);
   const base = process.env.E2E_BASE_URL || 'http://localhost:3000';
   expect(['localhost', '127.0.0.1']).toContain(new URL(base).hostname);
   const stamp = Date.now();
@@ -44,6 +45,7 @@ test('store manager creates and pauses a voucher; customer pays discounted depos
       sku: { code: `PROMO-${stamp}`, name: productName, barcode: `BAR-${stamp}`, unit: 'box' },
       price: 300000,
       initialStock: 10,
+      expiresOn: new Date(Date.now() + 4 * 86400000).toISOString().slice(0, 10),
     },
   });
   expect(productResponse.ok()).toBeTruthy();
@@ -112,8 +114,10 @@ test('store manager creates and pauses a voucher; customer pays discounted depos
     await customer.getByLabel('Mật khẩu', { exact: true }).fill(password);
     await customer.getByRole('button', { name: 'Đăng ký tài khoản', exact: true }).click();
     await expect(customer).toHaveURL(/\/$/);
-    await customer.getByLabel('Danh mục sản phẩm', {exact: true})
-      .getByRole('button', {name: category.name, exact: true}).click();
+    await customer.getByRole('button', { name: 'Bộ lọc sản phẩm' }).click();
+    await customer
+      .getByRole('combobox', { name: 'Danh mục sản phẩm', exact: true })
+      .selectOption(category.id);
     await expect(customer.locator('.product-card')).toHaveCount(1);
     await expect(customer.locator('.product-card')).toContainText(productName);
     await choosePickupStore(customer, storeName);
@@ -121,6 +125,10 @@ test('store manager creates and pauses a voucher; customer pays discounted depos
     await expect(customer.locator('.product-card .product-prices strong')).toHaveText('250.000 ₫');
     await customer.screenshot({ path: 'test-results/product-discount-mobile.png', fullPage: true });
     const offers = customer.getByRole('region', { name: 'Ưu đãi của cửa hàng' });
+    await offers.getByRole('button', { name: 'Dùng sớm, giá tốt' }).click();
+    await expect(offers.getByRole('button', { name: new RegExp(productName) })).toContainText(
+      /Hạn dùng.*Còn 10 hộp/,
+    );
     await expect(offers.locator('del')).toHaveText('300.000 ₫');
     await expect(offers.locator('.product-prices strong')).toHaveText('250.000 ₫');
     await expect(customer.locator('main')).not.toContainText(code);
@@ -151,6 +159,8 @@ test('store manager creates and pauses a voucher; customer pays discounted depos
     await customer.locator('a.cart-button').click();
     await customer.getByRole('link', { name: 'Tiếp tục đặt hàng', exact: true }).click();
     await expect(customer.locator('.voucher-control')).toContainText(code);
+    await customer.getByText('Nếu cửa hàng thiếu món', { exact: true }).click();
+    await customer.getByLabel(`Cho phép đề xuất thay ${productName}`).check();
     await customer.locator('input[name="slot"]').first().check();
     await customer.getByRole('button', { name: /Xem tổng thanh toán/ }).click();
     await expect(customer.getByLabel('Chi tiết thanh toán')).toContainText('33.750');
@@ -162,6 +172,50 @@ test('store manager creates and pauses a voucher; customer pays discounted depos
     const id = new URL(customer.url()).pathname.split('/').pop()!;
     await customer.getByRole('button', { name: 'Tiếp tục thanh toán', exact: true }).click();
     await customer.getByRole('button', { name: 'Thanh toán mô phỏng', exact: true }).click();
+    const replacementName = `Hộp thay thế ${stamp}`;
+    const replacement = await request.post(`/api/v1/stores/${store.id}/catalog/products`, {
+      headers: { ...headers, 'Idempotency-Key': crypto.randomUUID() },
+      data: {
+        name: replacementName,
+        categoryId: category.id,
+        sku: { code: `ALT-${stamp}`, barcode: `ALT-${stamp}`, name: replacementName, unit: 'box' },
+        price: 250000,
+        initialStock: 0,
+      },
+    });
+    expect(replacement.ok()).toBeTruthy();
+    const replacementId = (await replacement.json()).data.skuId;
+    const productPath = `/cua-hang/${store.id}/san-pham/${replacementId}`;
+    const notices = await customerContext.newPage();
+    await notices.setViewportSize({ width: 1440, height: 900 });
+    await login(notices, `promo-customer-${stamp}@example.test`);
+    await expect(notices).toHaveURL(/\/$/);
+    await notices.getByLabel('Tìm sản phẩm', { exact: true }).fill(replacementName);
+    await notices.getByRole('button', { name: replacementName, exact: true }).click();
+    await notices.getByRole('button', { name: 'Báo tôi khi có hàng' }).click();
+    await expect(notices.getByRole('button', { name: 'Hủy nhắc khi có hàng' })).toBeVisible();
+    await notices.getByRole('dialog').getByRole('button', { name: 'Đóng', exact: true }).click();
+    await manager.getByRole('button', { name: 'Tồn kho', exact: true }).click();
+    const waitingRow = manager.getByRole('row').filter({ hasText: replacementName });
+    await expect(waitingRow.getByRole('cell').nth(4)).toHaveText('1');
+    await waitingRow.getByRole('button', { name: 'Điều chỉnh', exact: true }).click();
+    const adjustment = manager.getByRole('dialog', { name: 'Điều chỉnh tồn kho' });
+    await adjustment.getByLabel('Số lượng thay đổi', { exact: false }).fill('4');
+    await adjustment.getByLabel('Lý do', { exact: true }).fill('Nhập thêm hàng');
+    await adjustment.getByRole('button', { name: 'Xác nhận điều chỉnh' }).click();
+    await expect(adjustment).not.toBeVisible();
+    await notices.getByRole('link', { name: 'Thông báo', exact: true }).click();
+    const restock = notices.getByRole('link', { name: new RegExp(replacementName) });
+    await expect(restock).toHaveAttribute('href', productPath);
+    await notices.getByRole('link', { name: 'Theo dõi', exact: true }).click();
+    const confirmedNotice = notices.getByRole('link', { name: /Đã xác nhận/ });
+    await expect(confirmedNotice).toHaveAttribute('href', '/don-hang/' + id);
+    await confirmedNotice.click();
+    await expect(notices).toHaveURL(new RegExp('/don-hang/' + id + '$'));
+    await notices.getByRole('link', { name: 'Thông báo', exact: true }).click();
+    await restock.click();
+    await expect(notices.getByRole('heading', { name: replacementName })).toBeVisible();
+    await expect(notices.getByRole('button', { name: 'Thêm vào giỏ' })).toBeEnabled();
     await manager.getByRole('link', { name: 'Soạn hàng', exact: true }).click();
     await manager
       .locator('.ops-card')
@@ -169,7 +223,15 @@ test('store manager creates and pauses a voucher; customer pays discounted depos
       .getByRole('button', { name: 'Nhận soạn đơn này', exact: true })
       .click();
     await expect(manager.getByText(`Mã ${code} · Giảm 25.000 ₫`, { exact: true })).toBeVisible();
-    await manager.getByLabel(`Mã hàng ${productName}`, { exact: true }).fill(`BAR-${stamp}`);
+    await manager.getByRole('button', { name: 'Đề xuất món thay thế' }).click();
+    await manager.getByLabel('Tìm món thay thế').fill(replacementName);
+    await manager.getByRole('radio', { name: new RegExp(replacementName) }).check();
+    await manager.getByRole('button', { name: 'Gửi đề xuất cho khách' }).click();
+    await customer.bringToFront();
+    await customer.getByRole('button', { name: 'Đồng ý thay món' }).click();
+    await expect(customer.getByText('Khách đã đồng ý')).toBeVisible();
+    await manager.bringToFront();
+    await manager.getByLabel(`Mã hàng ${replacementName}`, { exact: true }).fill(`ALT-${stamp}`);
     await manager.getByRole('button', { name: 'Xác nhận món', exact: true }).click();
     await manager.getByRole('button', { name: 'Đã kiểm tra, sẵn sàng nhận', exact: true }).click();
     await expect(customer.getByTestId('pickup-token')).toHaveText(/.{32,}/);

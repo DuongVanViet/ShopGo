@@ -1,6 +1,7 @@
 'use client';
 import {
   createContext,
+  Fragment,
   useCallback,
   useContext,
   useEffect,
@@ -8,10 +9,11 @@ import {
   useState,
   type ReactNode,
 } from 'react';
-import { useRouter } from 'next/navigation';
+import { usePathname, useRouter } from 'next/navigation';
 import { api, ApiError, messageOf } from '@/lib/api';
 import { isCustomerUser } from '@/lib/access';
-import type { Cart, Page, Store, User } from '@/types';
+import type { Cart, Store, User } from '@/types';
+import { ensureTab, sessionKey } from './tab-session';
 
 const STORE_SELECTION_KEY = 'shopgo-customer-store-v2';
 const RECENT_STORE_KEY = 'shopgo-recent-store';
@@ -22,8 +24,6 @@ interface ShopContext {
   recentStore: Store | null;
   setStore: (store: Store | null) => void;
   openStore: (id: string) => Promise<boolean>;
-  refreshStores: () => Promise<void>;
-  storesError: string;
   token: string | null;
   user: User | null;
   login: (token: string) => Promise<User>;
@@ -34,6 +34,7 @@ interface ShopContext {
   setVoucherCode: (code: string) => void;
   cartError: unknown;
   refreshCart: () => Promise<Cart | null>;
+  addOneToCart: (storeId: string, skuId: string) => Promise<boolean>;
   authOpen: boolean;
   openAuth: () => void;
   openDemoAuth: () => void;
@@ -44,10 +45,13 @@ interface ShopContext {
 const Context = createContext<ShopContext | null>(null);
 export function ShopProvider({ children }: { children: ReactNode }) {
   const router = useRouter();
+  const path = usePathname();
+  const publicPage =
+    ['/', '/login', '/register', '/quen-mat-khau', '/huong-dan'].includes(path) ||
+    path.startsWith('/cua-hang/');
   const [stores, setStores] = useState<Store[]>([]),
     [store, setSelectedStore] = useState<Store | null>(null),
-    [recentStore, setRecentStore] = useState<Store | null>(null),
-    [storesError, setStoresError] = useState('');
+    [recentStore, setRecentStore] = useState<Store | null>(null);
   const [token, setToken] = useState<string | null>(null),
     [user, setUser] = useState<User | null>(null),
     [cart, setCart] = useState<Cart | null>(null);
@@ -59,6 +63,10 @@ export function ShopProvider({ children }: { children: ReactNode }) {
   const currentToken = useRef<string | null>(null);
   const storeSelection = useRef(0);
   const currentStoreId = useRef<string | undefined>(undefined);
+  const authVersion = useRef(0);
+  const [phase, setPhase] = useState<'starting' | 'restoring' | 'ready' | 'failed'>('starting');
+  const [restoreAttempt, retryRestore] = useState(0);
+  const identity = user?.id ?? 'guest';
   const storeId = store?.id;
   const voucherIdentity = `${user?.id}:${storeId}`;
   const [voucher, setVoucher] = useState({ identity: '', code: '' });
@@ -66,18 +74,6 @@ export function ShopProvider({ children }: { children: ReactNode }) {
     clearTimeout(toastTimer.current);
     setToast({ text, error });
     toastTimer.current = setTimeout(() => setToast(null), 6000);
-  }, []);
-  const refreshStores = useCallback(async () => {
-    const token = currentToken.current;
-    if (!token) return;
-    try {
-      const result = await api<Page<Store>>('/stores?limit=100');
-      if (currentToken.current !== token) return;
-      setStores(result.items);
-      setStoresError('');
-    } catch (error) {
-      if (currentToken.current === token) setStoresError(messageOf(error));
-    }
   }, []);
   const commitStore = useCallback((nextStore: Store | null) => {
     if (currentStoreId.current !== nextStore?.id) {
@@ -90,34 +86,62 @@ export function ShopProvider({ children }: { children: ReactNode }) {
     setSelectedStore(nextStore);
   }, []);
   useEffect(() => {
-    const activeId = localStorage.getItem(STORE_SELECTION_KEY);
-    const recentId = localStorage.getItem(RECENT_STORE_KEY) ?? activeId;
+    if (phase !== 'ready') return;
+    const activeKey = STORE_SELECTION_KEY + ':' + identity;
+    const recentKey = RECENT_STORE_KEY + ':' + identity;
+    const activeId = sessionStorage.getItem(activeKey);
+    const recentId =
+      localStorage.getItem(recentKey) ??
+      activeId ??
+      (!user
+        ? (localStorage.getItem(RECENT_STORE_KEY) ?? localStorage.getItem(STORE_SELECTION_KEY))
+        : null);
     const selection = storeSelection.current;
     const controller = new AbortController();
+    if (user && !isCustomerUser(user)) {
+      const owned = user.ownedStores ?? [];
+      const ids = new Set(user.memberships.map((m) => m.storeId));
+      if (user.isAdmin && activeId) ids.add(activeId);
+      setStores(owned);
+      commitStore((activeId ? owned.find((s) => s.id === activeId) : owned[0]) ?? null);
+      void Promise.all(
+        Array.from(ids, (id) =>
+          api<Store>(`/stores/${id}`, { signal: controller.signal }).catch(() =>
+            owned.find((s) => s.id === id),
+          ),
+        ),
+      ).then((results) => {
+        if (controller.signal.aborted || selection !== storeSelection.current) return;
+        const assigned = results.filter((s): s is Store => !!s);
+        const all = [...owned.filter((s) => !assigned.some((a) => a.id === s.id)), ...assigned];
+        setStores(all);
+        commitStore(all.find((s) => s.id === activeId) ?? owned[0] ?? assigned[0] ?? null);
+      });
+      return () => controller.abort();
+    }
     for (const id of new Set([activeId, recentId])) {
       if (!id) continue;
       void api<Store>(`/stores/${encodeURIComponent(id)}`, { signal: controller.signal })
         .then((restored) => {
           if (controller.signal.aborted) return;
           if (id === activeId && storeSelection.current === selection) commitStore(restored);
-          if (id === recentId && (localStorage.getItem(RECENT_STORE_KEY) ?? activeId) === id) {
+          if (id === recentId && storeSelection.current === selection) {
             setRecentStore(restored);
-            localStorage.setItem(RECENT_STORE_KEY, id);
+            localStorage.setItem(recentKey, id);
           }
         })
         .catch((error) => {
           if (controller.signal.aborted || !(error instanceof ApiError) || error.status !== 404)
             return;
-          for (const key of [STORE_SELECTION_KEY, RECENT_STORE_KEY]) {
-            if (localStorage.getItem(key) === id) localStorage.removeItem(key);
-          }
+          if (sessionStorage.getItem(activeKey) === id) sessionStorage.removeItem(activeKey);
+          if (localStorage.getItem(recentKey) === id) localStorage.removeItem(recentKey);
         });
     }
     return () => {
       controller.abort();
-      clearTimeout(toastTimer.current);
     };
-  }, [commitStore]);
+  }, [commitStore, identity, phase, user]);
+  useEffect(() => () => clearTimeout(toastTimer.current), []);
   const refreshCart = useCallback(async () => {
     if (currentStoreId.current !== storeId || currentToken.current !== token) return null;
     const sequence = ++generation.current;
@@ -158,15 +182,17 @@ export function ShopProvider({ children }: { children: ReactNode }) {
     };
   }, [user, storeId, refreshCart]);
   const clearSession = useCallback(() => {
+    authVersion.current++;
+    sessionStorage.removeItem(sessionKey);
     storeSelection.current++;
     currentToken.current = null;
     setVoucher({ identity: '', code: '' });
     setToken(null);
     setUser(null);
     setStores([]);
-    setStoresError('');
+    setRecentStore(null);
     commitStore(null);
-    localStorage.removeItem(STORE_SELECTION_KEY);
+    setPhase('ready');
     generation.current++;
   }, [commitStore]);
   useEffect(() => {
@@ -180,50 +206,74 @@ export function ShopProvider({ children }: { children: ReactNode }) {
     window.addEventListener('shopgo:session-expired', expire);
     return () => window.removeEventListener('shopgo:session-expired', expire);
   }, [clearSession, notice, router]);
-  async function login(accessToken: string) {
-    const me = await api<User>('/me', { token: accessToken });
-    currentToken.current = accessToken;
-    generation.current++;
-    setCart(null);
-    setUser(me);
-    setToken(accessToken);
-    const owned = me.ownedStores ?? [];
-    if (!isCustomerUser(me)) {
-      const selection = ++storeSelection.current;
-      setStores(owned);
-      commitStore(owned[0] ?? null);
-      if (me.isAdmin) void refreshStores();
-      const membershipIds = [...new Set(me.memberships.map(({ storeId }) => storeId))];
-      if (membershipIds.length) {
-        void Promise.all(
-          membershipIds.map((id) =>
-            api<Store>(`/stores/${id}`).catch(() => owned.find((store) => store.id === id)),
-          ),
-        ).then((results) => {
-          if (currentToken.current !== accessToken) return;
-          const assigned = results.filter((result): result is Store => !!result);
-          setStores((current) => [
-            ...current.filter((store) => !assigned.some((value) => value.id === store.id)),
-            ...assigned,
-          ]);
-          if (storeSelection.current === selection && assigned[0]) {
-            commitStore(
-              assigned.find((store) => store.id === owned[0]?.id) ?? owned[0] ?? assigned[0],
-            );
-          }
-        });
+  const activate = useCallback(
+    (accessToken: string, me: User) => {
+      currentToken.current = accessToken;
+      storeSelection.current++;
+      generation.current++;
+      setVoucher({ identity: '', code: '' });
+      setCart(null);
+      setStores([]);
+      setRecentStore(null);
+      commitStore(null);
+      setUser(me);
+      setToken(accessToken);
+      setPhase('ready');
+      setAuthOpen(false);
+    },
+    [commitStore],
+  );
+  useEffect(() => {
+    const controller = new AbortController();
+    const version = authVersion.current;
+    const active = () => !controller.signal.aborted && authVersion.current === version;
+    async function restore() {
+      if (!active()) return;
+      const stored = sessionStorage.getItem(sessionKey);
+      if (!stored) {
+        setPhase('ready');
+        return;
+      }
+      setPhase('restoring');
+      try {
+        const me = await api<User>('/me', { token: stored, signal: controller.signal });
+        if (active()) activate(stored, me);
+      } catch (error) {
+        if (!active()) return;
+        if (error instanceof ApiError && error.status === 401) {
+          clearSession();
+          notice('Phiên đã hết hạn. Vui lòng đăng nhập lại.', true);
+        } else setPhase('failed');
       }
     }
-    setAuthOpen(false);
+    void ensureTab()
+      .then(restore)
+      .catch(() => {
+        if (active()) setPhase('failed');
+      });
+    return () => controller.abort();
+  }, [restoreAttempt, activate, clearSession, notice]);
+  async function login(accessToken: string) {
+    const version = ++authVersion.current;
+    await ensureTab();
+    const me = await api<User>('/me', { token: accessToken });
+    if (version !== authVersion.current) throw new Error('Phiên đăng nhập đã thay đổi.');
+    sessionStorage.setItem(sessionKey, accessToken);
+    if (
+      !user &&
+      store &&
+      isCustomerUser(me) &&
+      !sessionStorage.getItem(STORE_SELECTION_KEY + ':' + me.id)
+    )
+      sessionStorage.setItem(STORE_SELECTION_KEY + ':' + me.id, store.id);
+    activate(accessToken, me);
     notice(`Xin chào, ${me.displayName}!`);
     return me;
   }
   async function logout() {
-    try {
-      if (token) await api('/auth/logout', { method: 'POST', token });
-    } finally {
-      clearSession();
-    }
+    const previous = currentToken.current;
+    clearSession();
+    if (previous) await api('/auth/logout', { method: 'POST', token: previous, keepalive: true });
   }
   function updateUser(next: User) {
     setUser((current) =>
@@ -240,13 +290,13 @@ export function ShopProvider({ children }: { children: ReactNode }) {
   function setStore(nextStore: Store | null) {
     storeSelection.current++;
     commitStore(nextStore);
+    const key = STORE_SELECTION_KEY + ':' + identity;
+    if (nextStore) sessionStorage.setItem(key, nextStore.id);
+    else sessionStorage.removeItem(key);
     if (user && !isCustomerUser(user)) return;
     if (nextStore) {
-      localStorage.setItem(STORE_SELECTION_KEY, nextStore.id);
-      localStorage.setItem(RECENT_STORE_KEY, nextStore.id);
+      localStorage.setItem(RECENT_STORE_KEY + ':' + identity, nextStore.id);
       setRecentStore(nextStore);
-    } else {
-      localStorage.removeItem(STORE_SELECTION_KEY);
     }
   }
   async function openStore(id: string) {
@@ -261,6 +311,27 @@ export function ShopProvider({ children }: { children: ReactNode }) {
       return false;
     }
   }
+  async function addOneToCart(targetId: string, skuId: string) {
+    if (!token || !isCustomerUser(user)) return false;
+    const selection = storeSelection.current;
+    const stillCurrent = () =>
+      currentToken.current === token && storeSelection.current === selection;
+    const [target, basket] = await Promise.all([
+      store?.id === targetId ? store : api<Store>(`/stores/${encodeURIComponent(targetId)}`),
+      api<Cart>(`/cart?storeId=${encodeURIComponent(targetId)}`, { token }),
+    ]);
+    if (!stillCurrent() || basket.storeId !== targetId) return false;
+    const quantity = (basket.items.find((item) => item.skuId === skuId)?.quantity ?? 0) + 1;
+    await api(`/cart/items/${encodeURIComponent(skuId)}`, {
+      method: 'PUT',
+      token,
+      body: { storeId: targetId, quantity, expectedVersion: basket.version },
+    });
+    if (!stillCurrent()) return false;
+    if (currentStoreId.current !== targetId) setStore(target);
+    else await refreshCart().catch(() => {});
+    return true;
+  }
   return (
     <Context.Provider
       value={{
@@ -269,8 +340,6 @@ export function ShopProvider({ children }: { children: ReactNode }) {
         recentStore,
         setStore,
         openStore,
-        refreshStores,
-        storesError,
         token,
         user,
         login,
@@ -282,6 +351,7 @@ export function ShopProvider({ children }: { children: ReactNode }) {
           setVoucher({ identity: voucherIdentity, code: code.trim().toUpperCase() }),
         cartError,
         refreshCart,
+        addOneToCart,
         authOpen,
         openAuth: () => {
           setAuthOpen(false);
@@ -295,7 +365,30 @@ export function ShopProvider({ children }: { children: ReactNode }) {
         toast,
       }}
     >
-      {children}
+      {phase === 'failed' ? (
+        <main className="container gate" role="alert">
+          <h1>Chưa thể khôi phục phiên đăng nhập</h1>
+          <p>Kiểm tra kết nối rồi thử lại.</p>
+          <button className="button" onClick={() => retryRestore((n) => n + 1)}>
+            Thử lại
+          </button>
+          <button
+            className="text-button"
+            onClick={() => {
+              clearSession();
+              router.replace('/login');
+            }}
+          >
+            Đăng nhập lại
+          </button>
+        </main>
+      ) : phase === 'restoring' || (phase === 'starting' && !publicPage) ? (
+        <main className="container gate" role="status">
+          Đang khôi phục phiên đăng nhập…
+        </main>
+      ) : (
+        <Fragment key={identity}>{children}</Fragment>
+      )}
     </Context.Provider>
   );
 }

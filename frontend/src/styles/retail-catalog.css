@@ -11,30 +11,83 @@
 
 .shopgo-retail-hero {
   position: relative;
-  min-height: 390px;
+  isolation: isolate;
   border: 1px solid #dce9df;
   border-radius: 24px;
   overflow: hidden;
-  background: linear-gradient(105deg, #f8fff9 0%, #e9f9ee 58%, #d8f3e1 100%);
+  background: #effbf4;
   box-shadow: 0 16px 46px rgba(22, 83, 47, 0.1);
+}
+
+.shopgo-retail-hero-track {
+  display: grid;
+  min-height: 390px;
+  touch-action: pan-y pinch-zoom;
+}
+
+.shopgo-retail-hero-slide {
+  --hero-tint: #effbf4;
+  --hero-accent: #047c3d;
+  --hero-photo: url('/shopgo-retail-hero-v1.webp');
+  position: relative;
+  grid-area: 1 / 1;
+  display: flex;
+  align-items: center;
+  min-width: 0;
+  visibility: hidden;
+  opacity: 0;
+  transform: translateX(18px);
+  background: linear-gradient(105deg, #fff 0%, var(--hero-tint) 35%);
+  transition:
+    opacity 500ms ease,
+    transform 500ms ease,
+    visibility 0s linear 500ms;
+}
+
+.shopgo-retail-hero-slide[data-current='true'] {
+  z-index: 1;
+  visibility: visible;
+  opacity: 1;
+  transform: translateX(0);
+  transition-delay: 0s;
+}
+
+.shopgo-retail-hero-slide.hero-offers {
+  --hero-tint: #fff1d9;
+  --hero-accent: #9b4710;
+  --hero-photo: url('/shopgo-hero-offers.webp');
+}
+
+.shopgo-retail-hero-slide.hero-pickup {
+  --hero-tint: #e8f4f1;
+  --hero-accent: #17675b;
+  --hero-photo: url('/shopgo-hero-pickup.webp');
 }
 
 .shopgo-retail-hero-copy {
   position: relative;
-  z-index: 3;
+  z-index: 2;
   width: 51%;
-  padding: 56px 18px 52px 52px;
+  padding: 56px 18px 68px 52px;
+  opacity: 0;
+  transition: opacity 110ms ease-out;
+}
+
+.shopgo-retail-hero-slide[data-current='true'] .shopgo-retail-hero-copy {
+  opacity: 1;
+  transition: opacity 300ms ease-out 120ms;
 }
 
 .shopgo-retail-kicker {
   margin: 0 0 13px;
-  color: var(--retail-green);
+  color: var(--hero-accent);
   font-size: 12px;
   font-weight: 800;
   letter-spacing: 0.14em;
+  text-transform: uppercase;
 }
 
-.shopgo-retail-hero-copy h1 {
+.shopgo-retail-hero-copy h2 {
   max-width: 570px;
   margin: 0;
   color: #073d24;
@@ -44,10 +97,10 @@
   line-height: 0.98;
 }
 
-.shopgo-retail-hero-copy h1 span {
+.shopgo-retail-hero-copy h2 span {
   display: block;
   margin-top: 10px;
-  color: var(--retail-green);
+  color: var(--hero-accent);
   font-size: 0.72em;
   letter-spacing: -0.035em;
 }
@@ -93,15 +146,75 @@
   position: absolute;
   inset: 0 0 0 37%;
   z-index: 1;
-  background-image:
-    linear-gradient(90deg, #effbf4 0%, rgba(239, 251, 244, 0.65) 13%, transparent 39%),
-    url('/shopgo-retail-hero-v1.webp');
+  background-image: linear-gradient(90deg, var(--hero-tint), transparent 43%), var(--hero-photo);
   background-position: center right;
   background-size: cover;
 }
 
-.shopgo-retail-hero-media .grocery-art {
-  display: none;
+.shopgo-retail-hero-controls {
+  position: absolute;
+  z-index: 2;
+  bottom: 12px;
+  left: 50%;
+  display: flex;
+  align-items: center;
+  gap: 2px;
+  padding: 3px 5px;
+  transform: translateX(-50%);
+  border: 1px solid rgba(6, 100, 51, 0.17);
+  border-radius: 999px;
+  background: rgba(255, 255, 255, 0.96);
+  box-shadow: 0 5px 18px rgba(20, 61, 36, 0.14);
+}
+
+.shopgo-retail-hero-controls button {
+  display: grid;
+  flex: 0 0 auto;
+  place-items: center;
+  width: 36px;
+  height: 36px;
+  padding: 0;
+  border: 0;
+  border-radius: 999px;
+  color: #144b32;
+  background: transparent;
+}
+
+.shopgo-retail-hero-controls button:hover {
+  background: #e5f3e9;
+}
+
+.shopgo-retail-hero-controls button:focus-visible {
+  outline: 2px solid #086c39;
+  outline-offset: -2px;
+}
+
+.shopgo-retail-hero-controls .shopgo-retail-hero-dot {
+  width: 27px;
+}
+
+.shopgo-retail-hero-dot span {
+  width: 8px;
+  height: 8px;
+  border-radius: 999px;
+  background: #81998b;
+}
+
+.shopgo-retail-hero-dot[aria-current='true'] span {
+  width: 19px;
+  background: #077038;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .shopgo-retail-hero-slide {
+    transform: none;
+  }
+
+  .shopgo-retail-hero-slide,
+  .shopgo-retail-hero-copy,
+  .shopgo-retail-hero-slide[data-current='true'] .shopgo-retail-hero-copy {
+    transition: none;
+  }
 }
 
 .shopgo-retail-floating-card {
@@ -527,6 +640,14 @@
   align-items: start;
 }
 
+.shopgo-mobile-category-filter {
+  display: none;
+}
+
+.catalog-filter-toggle {
+  display: none;
+}
+
 .shopgo-retail-filter-panel {
   position: sticky;
   top: 136px;
@@ -671,6 +792,8 @@
 }
 
 .shopgo-retail-product-card {
+  display: flex;
+  flex-direction: column;
   position: relative;
   min-width: 0;
   overflow: hidden;
@@ -686,34 +809,55 @@
   box-shadow: 0 12px 28px rgba(21, 94, 51, 0.1);
 }
 
-.shopgo-retail-favorite {
-  position: absolute;
-  top: 10px;
-  right: 10px;
-  z-index: 4;
+.product-card-actions {
   display: grid;
-  width: 30px;
-  height: 30px;
+  grid-template-columns: minmax(0, 2fr) minmax(0, 3fr);
+  overflow: hidden;
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  background: var(--white);
+}
+.product-card-actions button {
+  display: grid;
   place-items: center;
-  border: 1px solid #e1e7e3;
-  border-radius: 50%;
-  color: #7d8781;
-  background: rgba(255, 255, 255, 0.92);
+  min-width: 0;
+  min-height: 44px;
+  padding: 0;
+  border: 0;
+  border-radius: 0;
 }
-
-.shopgo-retail-favorite:disabled {
-  opacity: 0.65;
+.product-card-actions button:focus-visible {
+  outline: 2px solid currentColor;
+  outline-offset: -4px;
 }
-
+.product-card-add {
+  color: white;
+  background: #07843f;
+}
+.product-card-add:hover:not(:disabled) {
+  background: #056830;
+}
+.product-card-add:disabled {
+  background: var(--line);
+  color: var(--muted);
+  opacity: 1;
+}
+.shopgo-retail-favorite {
+  color: var(--green-dark);
+  background: var(--lime);
+}
 .shopgo-retail-favorite:hover:not(:disabled),
-.shopgo-retail-favorite[aria-pressed='true'],
+.shopgo-retail-favorite[aria-pressed='true'] {
+  color: #a02043;
+  background: #ffedf1;
+}
 .favorite-inline[aria-pressed='true'] svg {
   color: #b82048;
 }
-
-.shopgo-retail-favorite[aria-pressed='true'] {
-  border-color: #e8a7b8;
-  background: #fff2f5;
+html[data-theme='dark'] .shopgo-retail-favorite[aria-pressed='true'],
+html[data-theme='dark'] .shopgo-retail-favorite:hover:not(:disabled) {
+  color: #ffb4c7;
+  background: #452332;
 }
 
 .retail-favorites-page {
@@ -724,11 +868,6 @@
 .retail-favorites-page .product-picture {
   display: grid;
   place-items: center;
-}
-
-.retail-favorites-page .visit-store-button:disabled {
-  background: var(--line);
-  color: var(--muted);
 }
 
 .shopgo-retail-product-card .product-picture {
@@ -750,60 +889,49 @@
 
 .shopgo-retail-product-card .product-info {
   display: flex;
-  min-height: 207px;
+  flex: 1;
+  min-height: 0;
   flex-direction: column;
   padding: 12px 13px 13px;
 }
 
 .shopgo-retail-product-card .product-name {
-  min-height: 38px;
+  min-height: 0;
+  overflow-wrap: anywhere;
   color: #1d2821;
-  font-size: 12px;
+  font-size: 15px;
   font-weight: 760;
   line-height: 1.4;
 }
 
-.shopgo-retail-product-card .product-info > p {
-  margin: 2px 0 6px;
-  color: #77817a;
-  font-size: 9px;
+.product-card-seller {
+  margin: 3px 0 4px;
+  color: var(--muted);
+  font-size: 12px;
+  overflow-wrap: anywhere;
 }
-
-.shopgo-retail-product-card .product-store-line {
-  min-height: 43px;
-  margin: 0 0 4px;
-  color: #65736a;
-  font-size: 8px;
+.product-card-seller button {
+  padding: 0;
+  border: 0;
+  background: transparent;
+  color: var(--green-dark);
+  font-weight: 650;
+  text-align: start;
 }
-
-.shopgo-retail-product-card .product-store-line > span {
-  min-width: 0;
-}
-
-.shopgo-retail-product-card .product-store-line span,
-.shopgo-retail-product-card .product-store-line small {
-  display: block;
-}
-
-.shopgo-retail-product-card .product-store-line small {
-  margin-top: 2px;
-  overflow: hidden;
-  color: #7c8981;
-  font-size: 7px;
-  text-overflow: ellipsis;
-  white-space: nowrap;
+.product-card-seller button:hover:not(:disabled) {
+  text-decoration: underline;
 }
 
 .shopgo-retail-product-card .stock-tag {
   position: static;
   display: inline-flex;
   width: fit-content;
-  margin-top: auto;
+  margin-top: 0;
   padding: 0;
   border: 0;
   color: #07823e;
   background: transparent;
-  font-size: 9px;
+  font-size: 11px;
   font-weight: 720;
 }
 
@@ -820,17 +948,6 @@
   color: #b14b45;
 }
 
-.shopgo-retail-product-expiry {
-  display: inline-flex;
-  align-items: center;
-  gap: 4px;
-  width: fit-content;
-  margin-top: 5px;
-  color: #805700;
-  font-size: 8px;
-  font-weight: 700;
-}
-
 .shopgo-retail-expiry-note {
   display: flex;
   align-items: center;
@@ -840,7 +957,8 @@
 
 .shopgo-retail-product-card .product-bottom {
   display: block;
-  margin-top: 8px;
+  padding-top: 10px;
+  margin-top: auto;
 }
 
 .shopgo-retail-product-card .product-bottom > strong {
@@ -849,39 +967,6 @@
   color: #df1717;
   font-size: 15px;
   letter-spacing: -0.02em;
-}
-
-.shopgo-retail-product-card .add-button,
-.shopgo-retail-product-card .visit-store-button {
-  display: flex;
-  width: 100%;
-  min-height: 35px;
-  align-items: center;
-  justify-content: center;
-  gap: 6px;
-  border-radius: 8px;
-  color: #fff;
-  background: linear-gradient(135deg, #0ba64e, #07843f);
-  font-size: 9px;
-  font-weight: 800;
-}
-
-.shopgo-retail-product-card .add-button {
-  position: static;
-  height: auto;
-  padding: 8px 10px;
-}
-
-.shopgo-retail-product-card .add-button:disabled {
-  color: #8a938e;
-  background: #e9eeeb;
-}
-
-.shopgo-retail-product-card .visit-store-button {
-  min-height: 42px;
-  padding: 7px;
-  line-height: 1.25;
-  text-align: center;
 }
 
 .shopgo-retail-empty-actions {
@@ -994,9 +1079,7 @@ html[data-theme='dark'] .shopgo-retail-store-discovery .store-scope-card {
 }
 
 html[data-theme='dark'] .shopgo-retail-filter-title,
-html[data-theme='dark'] .shopgo-retail-stock-filter label,
-html[data-theme='dark'] .shopgo-retail-product-card .product-info > p,
-html[data-theme='dark'] .shopgo-retail-product-card .product-store-line {
+html[data-theme='dark'] .shopgo-retail-stock-filter label {
   color: #bdcac1;
 }
 
@@ -1014,8 +1097,11 @@ html[data-theme='dark'] .shopgo-retail-coming-filter small {
   color: #a8b7ad;
 }
 
-html[data-theme='dark'] .shopgo-retail-product-expiry {
-  color: #f0cc78;
+html[data-theme='dark'] .shopgo-retail-product-card .stock-tag {
+  color: #9eddb0;
+}
+html[data-theme='dark'] .shopgo-retail-product-card .stock-tag.sold {
+  color: #ffa99e;
 }
 
 @media (max-width: 1180px) {
@@ -1037,13 +1123,13 @@ html[data-theme='dark'] .shopgo-retail-product-expiry {
 }
 
 @media (max-width: 900px) {
-  .shopgo-retail-hero {
+  .shopgo-retail-hero-track {
     min-height: 430px;
   }
 
   .shopgo-retail-hero-copy {
     width: 65%;
-    padding: 50px 30px;
+    padding: 42px 30px 67px;
   }
 
   .shopgo-retail-hero-media {
@@ -1103,37 +1189,44 @@ html[data-theme='dark'] .shopgo-retail-product-expiry {
   }
 
   .shopgo-retail-hero {
-    min-height: 530px;
     border-radius: 18px;
+  }
+
+  .shopgo-retail-hero-track {
+    min-height: 0;
+  }
+
+  .shopgo-retail-hero-slide {
+    flex-direction: column;
+    align-items: stretch;
+    background: linear-gradient(180deg, #fff 0%, var(--hero-tint) 42%);
   }
 
   .shopgo-retail-hero-copy {
     width: 100%;
-    padding: 34px 24px;
+    padding: 30px 22px 18px;
   }
 
-  .shopgo-retail-hero-copy h1 {
-    font-size: 43px;
+  .shopgo-retail-hero-copy h2 {
+    font-size: clamp(29px, 8vw, 43px);
   }
 
   .shopgo-retail-hero-copy > p:not(.shopgo-retail-kicker) {
-    width: 82%;
     font-size: 13px;
   }
 
   .shopgo-retail-hero-points {
-    width: 70%;
-    flex-direction: column;
-    gap: 8px;
+    gap: 8px 14px;
+    margin-top: 16px;
+    font-size: 12px;
   }
 
   .shopgo-retail-hero-media {
-    inset: auto 0 0 0;
-    height: 245px;
+    position: relative;
+    inset: auto;
+    flex: 1 0 clamp(192px, 42vw, 280px);
     opacity: 1;
-    background-image:
-      linear-gradient(180deg, #effbf4 0%, rgba(239, 251, 244, 0.2) 35%, transparent 55%),
-      url('/shopgo-retail-hero-v1.webp');
+    background-image: linear-gradient(180deg, var(--hero-tint), transparent 36%), var(--hero-photo);
     background-position: 62% center;
   }
 
@@ -1238,8 +1331,47 @@ html[data-theme='dark'] .shopgo-retail-product-expiry {
     display: none;
   }
 
+  .shopgo-mobile-category-filter {
+    display: grid;
+    gap: 6px;
+    margin: 12px 15px 0;
+  }
+
+  .shopgo-mobile-category-filter select {
+    min-width: 0;
+    width: 100%;
+  }
+
   .shopgo-retail-filter-title {
-    padding: 13px 15px;
+    display: none;
+  }
+  .catalog-filter-toggle {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    width: 100%;
+    min-height: 46px;
+    padding: 9px 15px;
+    border: 0;
+    background: var(--white);
+    color: var(--ink);
+    font-size: 14px;
+    font-weight: 650;
+  }
+  .catalog-filter-toggle span {
+    padding: 0 7px;
+    background: var(--lime);
+    color: var(--green-dark);
+    border-radius: 10px;
+  }
+  .catalog-filter-toggle svg:last-child {
+    margin-left: auto;
+  }
+  .catalog-filter-toggle[aria-expanded='true'] svg:last-child {
+    transform: rotate(180deg);
+  }
+  .catalog-filter-fields[data-expanded='false'] {
+    display: none;
   }
 
   .shopgo-retail-stock-filter {
@@ -1250,9 +1382,8 @@ html[data-theme='dark'] .shopgo-retail-product-expiry {
   }
 
   .shopgo-retail-reset-filter {
-    display: inline-flex;
-    width: auto;
-    margin: 8px 8px 8px 0;
+    width: calc(100% - 30px);
+    margin: 0 15px 14px;
   }
 
   .shopgo-retail-product-results .product-grid {
@@ -1270,16 +1401,7 @@ html[data-theme='dark'] .shopgo-retail-product-expiry {
   }
 
   .shopgo-retail-product-card .product-info {
-    min-height: 213px;
     padding: 10px;
-  }
-
-  .shopgo-retail-product-card .product-store-line {
-    min-height: 38px;
-  }
-
-  .shopgo-retail-product-card .add-button span {
-    display: none;
   }
 
   .shopgo-retail-journey {
@@ -1296,12 +1418,8 @@ html[data-theme='dark'] .shopgo-retail-product-expiry {
   }
 }
 
-@media (max-width: 390px) {
+@media (max-width: 350px) {
   .shopgo-retail-product-results .product-grid {
     grid-template-columns: 1fr;
-  }
-
-  .shopgo-retail-product-card .product-info {
-    min-height: 190px;
   }
 }

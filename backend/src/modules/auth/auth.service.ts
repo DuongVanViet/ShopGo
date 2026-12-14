@@ -8,8 +8,11 @@ import { constantEqual, hash, hmac, randomToken } from '../../common/crypto';
 import { fail, must } from '../../common/errors';
 import { Actor } from '../../common/context';
 import { audit } from '../../common/events';
+import { rateLimit } from '../../common/rate-limit';
 import { fullAddress, normalizePhone, ProfileUpdate, Registration } from './auth.dto';
+import { EmailOtpService, EmailVerification } from './email-otp.service';
 import { hashPassword, verifyPassword } from './password';
+import { accountNotRegistered, limitAuthRequest } from './auth-request';
 
 export const MAX_AVATAR_BYTES = 5 * 1024 * 1024;
 const AVATAR_URL_PREFIX = '/api/v1/media/avatars/';
@@ -43,15 +46,21 @@ export class AuthService {
   constructor(
     @Inject(Db) private readonly db: Db,
     @Inject(ENV) private readonly env: Env,
+    @Inject(EmailOtpService) private readonly emailOtp: EmailOtpService,
   ) {
     this.avatarDirectory = resolve(env.UPLOAD_DIR, 'avatars');
   }
   async register(input: Registration, ip: string, requestId: string) {
+    const verification = input.email && input.emailVerification;
+    if (input.email && this.emailOtp.requiresRegistration && !verification)
+      fail('EMAIL_OTP_REQUIRED', 'Xác minh email để hoàn tất đăng ký.', 422);
     const allowed = await this.db.tx((tx) => this.rate(tx, `register-ip:${hash(ip)}`, 12, 3600));
     if (!allowed)
       fail('RATE_LIMITED', 'Bạn đã gửi nhiều yêu cầu đăng ký. Vui lòng thử lại sau.', 429);
     const passwordHash = await hashPassword(input.password);
-    return this.db.tx(async (tx) => {
+    const registered = await this.db.tx(async (tx) => {
+      if (verification && !(await this.emailOtp.consume(tx, 'REGISTER', verification, input.email)))
+        return null;
       const duplicate = await one(
         tx,
         'SELECT id FROM users WHERE ($1::text IS NOT NULL AND phone_normalized=$1) OR ($2::text IS NOT NULL AND email_normalized=$2)',
@@ -108,24 +117,27 @@ export class AuthService {
       });
       return { ...(await this.session(tx, user.id)), accountType: input.accountType, storeId };
     });
+    if (!registered) this.invalidEmailOtp();
+    return registered;
   }
   async passwordLogin(identifier: string, password: string, ip: string) {
     const normalized = identifier.includes('@')
       ? identifier.trim().toLowerCase()
       : normalizePhone(identifier);
-    const allowed = await this.db.tx(async (tx) => {
-      const byIp = await this.rate(tx, `login-ip:${hash(ip)}`, 40, 600);
-      const byIdentity = await this.rate(tx, `login-identity:${hash(normalized)}`, 12, 600);
-      return byIp && byIdentity;
-    });
-    if (!allowed) fail('RATE_LIMITED', 'Quá nhiều lần đăng nhập. Vui lòng thử lại sau.', 429);
+    await limitAuthRequest(
+      this.db,
+      [`login-ip:${hash(ip)}`, 40],
+      [`login-identity:${hash(normalized)}`, 12],
+      'Quá nhiều lần đăng nhập. Vui lòng thử lại sau.',
+    );
     const user = await one(
       this.db.pool,
       'SELECT id,password_hash,status FROM users WHERE email_normalized=$1 OR phone_normalized=$1',
       [normalized],
     );
-    const valid = await verifyPassword(password, user?.password_hash ?? null);
-    if (!valid || !user || user.status !== 'ACTIVE')
+    if (!user) accountNotRegistered(normalized);
+    const valid = await verifyPassword(password, user.password_hash);
+    if (!valid || user.status !== 'ACTIVE')
       fail('INVALID_CREDENTIALS', 'Số điện thoại/email hoặc mật khẩu không đúng.', 401);
     return this.db.tx(async (tx) => {
       const current = await one(
@@ -138,24 +150,47 @@ export class AuthService {
       return this.session(tx, user.id);
     });
   }
-  async rate(tx: Tx, key: string, maximum: number, seconds: number) {
-    const row = await one(
-      tx,
-      `INSERT INTO rate_limits(key,count,resets_at) VALUES($1,1,clock_timestamp()+$2*interval '1 second')
-      ON CONFLICT(key) DO UPDATE SET count=CASE WHEN rate_limits.resets_at<=clock_timestamp() THEN 1 ELSE rate_limits.count+1 END,
-      resets_at=CASE WHEN rate_limits.resets_at<=clock_timestamp() THEN clock_timestamp()+$2*interval '1 second' ELSE rate_limits.resets_at END RETURNING count`,
-      [key, seconds],
+  async emailLogin(verification: EmailVerification, ip: string) {
+    const allowed = await this.db.tx((tx) =>
+      this.rate(tx, 'email-otp-verify-ip:' + hash(ip), 40, 600),
     );
-    return row!.count <= maximum;
+    if (!allowed) fail('RATE_LIMITED', 'Bạn đã thử nhiều lần. Vui lòng thử lại sau 10 phút.', 429);
+    const session = await this.db.tx(async (tx) => {
+      const challenge = await this.emailOtp.consume(tx, 'LOGIN', verification);
+      if (!challenge) return null;
+      const user = await one<{ id: string }>(
+        tx,
+        "SELECT id FROM users WHERE id=$1 AND email_normalized=$2 AND status='ACTIVE' FOR SHARE",
+        [challenge.user_id, challenge.email],
+      );
+      return user ? this.session(tx, user.id) : null;
+    });
+    if (!session) this.invalidEmailOtp();
+    return session;
+  }
+  private invalidEmailOtp(): never {
+    fail('INVALID_EMAIL_OTP', 'Mã email chưa đúng, đã hết hạn hoặc đã được sử dụng.', 400);
+  }
+  rate(tx: Tx, key: string, maximum: number, seconds: number) {
+    return rateLimit(tx, key, maximum, seconds);
   }
   async requestOtp(phone: string, ip: string) {
-    if (this.env.OTP_MODE !== 'local')
-      fail('OTP_UNAVAILABLE', 'Chưa cấu hình nhà cung cấp OTP.', 503);
-    const code = String(randomInt(100000, 1000000));
-    const result = await this.db.tx(async (tx) => {
-      const ipAllowed = await this.rate(tx, `otp-ip:${hash(ip)}`, 20, 600);
-      const phoneAllowed = await this.rate(tx, `otp-phone:${phone}`, 3, 600);
-      if (!ipAllowed || !phoneAllowed) return null;
+    await limitAuthRequest(
+      this.db,
+      [`otp-ip:${hash(ip)}`, 20],
+      [`otp-phone:${phone}`, 3],
+      'Vui lòng chờ trước khi yêu cầu mã mới.',
+    );
+    return this.db.tx(async (tx) => {
+      const user = await one(tx, 'SELECT status FROM users WHERE phone_normalized=$1 FOR SHARE', [
+        phone,
+      ]);
+      if (!user) accountNotRegistered(phone);
+      if (user.status !== 'ACTIVE')
+        fail('ACCOUNT_UNAVAILABLE', 'Tài khoản hiện không thể đăng nhập.', 403);
+      if (this.env.OTP_MODE !== 'local')
+        fail('OTP_UNAVAILABLE', 'Chưa cấu hình nhà cung cấp OTP.', 503);
+      const code = String(randomInt(100000, 1000000));
       const challenge = await one(
         tx,
         `INSERT INTO otp_challenges(phone_normalized,code_hash,expires_at) VALUES($1,$2,clock_timestamp()+$3*interval '1 second') RETURNING id,expires_at`,
@@ -163,8 +198,6 @@ export class AuthService {
       );
       return { challengeId: challenge!.id, expiresAt: challenge!.expires_at, localCode: code };
     });
-    if (!result) fail('RATE_LIMITED', 'Vui lòng chờ trước khi yêu cầu mã mới.', 429);
-    return result;
   }
   async verify(challengeId: string, code: string, ip: string) {
     const result = await this.db.tx(async (tx) => {
@@ -190,11 +223,11 @@ export class AuthService {
       ]);
       const user = await one(
         tx,
-        `INSERT INTO users(phone_normalized,display_name) VALUES($1,'Khách hàng') ON CONFLICT(phone_normalized) DO UPDATE SET updated_at=now() RETURNING *`,
+        'SELECT id,status FROM users WHERE phone_normalized=$1 FOR SHARE',
         [challenge.phone_normalized],
       );
-      if (user!.status !== 'ACTIVE') return { error: 'ACCOUNT_UNAVAILABLE' };
-      return this.session(tx, user!.id);
+      if (!user || user.status !== 'ACTIVE') return { error: 'ACCOUNT_UNAVAILABLE' };
+      return this.session(tx, user.id);
     });
     if ('error' in result)
       fail(

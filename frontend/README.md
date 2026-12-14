@@ -18,7 +18,7 @@ Terminal frontend — bản production đã build, phù hợp thử toàn bộ l
 & "C:\Users\vanvi\ShopGo\scripts\frontend.cmd" start
 ```
 
-Mở **http://localhost:3000**. Muốn tự sửa giao diện với hot reload thì dùng `frontend.cmd dev` thay cho `start`; không chạy hai chế độ trên cùng port. Trong dev, đổi mã hoặc tải lại toàn trang có thể làm mất phiên đăng nhập được giữ trong memory.
+Mở **http://localhost:3000**. Dùng `frontend.cmd dev` khi cần hot reload và chạy một chế độ trên mỗi cổng. Tải lại trang sẽ khôi phục phiên còn hiệu lực của tab.
 
 Thanh đầu trang có **Đăng nhập** và **Đăng ký** riêng, hiển thị cả trên điện thoại. Đăng nhập từ thanh đầu trang, giỏ hàng, thêm sản phẩm hoặc khi hết phiên đều mở form SĐT/email + mật khẩu. OTP chỉ mở khi chọn rõ **Dùng tài khoản mẫu** trên trang đăng nhập hoặc **Chọn tài khoản mẫu** trong hướng dẫn.
 
@@ -36,9 +36,9 @@ Khi cài từ checkout mới, chạy `frontend.cmd install`, sau đó `frontend.
 
 `next.config.mjs` chuyển `/api/v1/*` sang backend qua rewrite cùng origin; mặc định `http://127.0.0.1:3001`. Có thể tạo `frontend/.env.local` từ `.env.example` để thay `BACKEND_URL`, rồi khởi động lại frontend; build lại trước dùng production nếu thay cấu hình rewrite.
 
-Không đưa AUTH_SECRET, payment secret hoặc AI service token vào frontend. Bearer session chỉ nằm trong bộ nhớ tab, không ghi localStorage/sessionStorage; localStorage chỉ lưu ID cửa hàng. Chuyển trang bằng điều hướng trong app giữ phiên; tải lại toàn trang cần đăng nhập lại. Mỗi tab/cửa sổ có thể đăng nhập vai trò khác nhau.
+Mỗi tab lưu Bearer token trong `sessionStorage` và xác minh lại qua `GET /me` khi tải trang. Hai tab cùng URL có thể dùng hai tài khoản. Khi đăng xuất, backend thu hồi phiên của tab đó. Phiên hết hạn theo `SESSION_TTL_SECONDS`. Cửa hàng đang chọn gắn với tab và tài khoản, còn cửa hàng gần nhất được nhớ theo tài khoản. Secret của dịch vụ nằm trên backend.
 
-`NEXT_PUBLIC_DEMO_MODE=false` ẩn nút chọn tài khoản mẫu khi build. Nút demo vẫn phải xin và xác minh OTP qua backend; chỉ tự điền khi backend trả `localCode`. Backend production phải tắt OTP local theo thiết kế. Không tự động đăng nhập hay gọi API ghi dữ liệu lúc mở trang.
+Trong môi trường thử nghiệm, mở **Hướng dẫn → Thử quy trình bằng tài khoản mẫu** để vào tài khoản mẫu. `NEXT_PUBLIC_DEMO_MODE=false` ẩn lối vào này khi build. Nút demo xin và xác minh OTP qua backend, chỉ tự điền khi backend trả `localCode`. Backend production phải tắt OTP local.
 
 ## Các màn hình
 
@@ -47,6 +47,7 @@ Không đưa AUTH_SECRET, payment secret hoặc AI service token vào frontend. 
 | `/` | Mặc định xem sản phẩm của tất cả cửa hàng; tìm/lọc, chọn một cửa hàng để thu hẹp catalog, xem chi tiết và thêm giỏ |
 | `/register` | Đăng ký user bằng tên + SĐT/email + mật khẩu; seller hai bước thông tin cửa hàng và địa chỉ/ghim |
 | `/login` | Đăng nhập SĐT/email + mật khẩu; nút riêng mở demo OTP |
+| `/quen-mat-khau` | Nhận mã xác minh qua địa chỉ đã đăng ký, đặt lại mật khẩu và đăng nhập lại |
 | `/seller/location` | Chủ cửa hàng xem/sửa địa chỉ và tọa độ đã lưu |
 | `/gio-hang` | Sửa/xóa số lượng theo version, xem giá hiện tại theo cửa hàng |
 | `/thanh-toan` | Slot tương lai, voucher, quote server, đặt trả tiền mặt khi nhận, chống retry tạo trùng |
@@ -56,7 +57,7 @@ Không đưa AUTH_SECRET, payment secret hoặc AI service token vào frontend. 
 | `/nhan-hang` | Counter nhập token QR, lookup, CASH collection, handover theo version và quyền |
 | `/quan-ly` | Seller/Manager/Admin tạo danh mục, sản phẩm và tải ảnh; cấp tài khoản nhân viên; quản lý tồn, giá, đơn, slot và báo cáo |
 | `/he-thong` | Admin tạo dữ liệu hệ thống, voucher và cấp membership |
-| `/tro-ly` | Danh sách dự kiến có ngân sách, preview và xác nhận apply; chat qua AI Gateway nếu AI service được cấu hình |
+| `/tro-ly` | Lập danh sách theo ngân sách, hỏi Mầm theo danh mục cửa hàng và xác nhận thêm vào giỏ |
 | `/huong-dan` | Hướng dẫn trải nghiệm nhiều vai trò |
 
 USER đã đăng nhập có lựa chọn **Tất cả cửa hàng** ở thanh đầu trang. Đây là chế độ mặc định khi chưa chọn cửa hàng và dùng feed public `/products`; chọn một cửa hàng sẽ chuyển catalog sang `/stores/{storeId}/products`. Khách chưa đăng nhập, Seller, Staff và Admin không thấy bộ chọn dành cho khách; tài khoản vận hành vẫn dùng cửa hàng được phân công.
@@ -93,7 +94,7 @@ Các thao tác ghi cần chống lặp dùng Idempotency-Key theo phương thứ
 
 Đơn/soạn hàng dùng polling và tải lại khi tab trở về foreground. Không hiển thị QR trước READY, không cho handover khi paymentStatus chưa PAID. Chưa hỗ trợ camera scanner, thanh toán online trực tiếp, hoàn tiền qua UI, delivery, loyalty hoặc review. Ảnh do seller tải lên được hiển thị ở thẻ và chi tiết sản phẩm; sản phẩm chưa có ảnh vẫn dùng SVG minh họa. Tên/giá/tồn luôn là dữ liệu API.
 
-AI chat không có câu trả lời dựng sẵn để che lỗi provider. Khi chưa cấu hình AI, tạo danh sách dự kiến thủ công vẫn hoạt động qua API proposal; phải xem và xác nhận mới thêm vào giỏ, không tự checkout.
+Mầm dùng được với danh mục và chính sách đã duyệt ngay cả khi chưa cấu hình nhà cung cấp hội thoại. Khi muốn nhờ Mầm tư vấn tự do, cấu hình Gemini hoặc adapter riêng ở backend. Khách xem đề xuất và bấm xác nhận để thêm món vào giỏ. [Hướng dẫn cấu hình](../backend/AI_CONTRACT.md)
 
 ## Kiểm tra
 

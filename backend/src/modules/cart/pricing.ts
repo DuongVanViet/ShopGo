@@ -36,7 +36,7 @@ export async function priceCart(tx: Tx, cart: any, slotId: string, voucherCode?:
     `SELECT ci.sku_id,ci.quantity,s.code,s.name,s.active AS sku_active,ss.active,
     (ss.expires_on IS NULL OR ss.expires_on >=
       (($3::timestamptz - interval '1 microsecond') AT TIME ZONE st.timezone)::date) AS valid_at_pickup,
-    ${storePriceFields},ss.version,b.on_hand-b.reserved AS available
+    ${storePriceFields},ss.pricing_version,b.on_hand-b.reserved AS available
     FROM cart_items ci JOIN skus s ON s.id=ci.sku_id JOIN store_skus ss ON ss.sku_id=s.id AND ss.store_id=$2
     JOIN stores st ON st.id=ss.store_id
     JOIN inventory_balances b ON b.store_id=ss.store_id AND b.sku_id=s.id WHERE ci.cart_id=$1 ORDER BY ci.sku_id`,
@@ -73,7 +73,7 @@ export async function priceCart(tx: Tx, cart: any, slotId: string, voucherCode?:
       originalUnitPrice: row.original_price,
       quantity: row.quantity,
       lineTotal: row.price * row.quantity,
-      priceVersion: row.version,
+      priceVersion: row.pricing_version,
     };
   });
   const subtotal = items.reduce((sum, item) => sum + item.lineTotal, 0);

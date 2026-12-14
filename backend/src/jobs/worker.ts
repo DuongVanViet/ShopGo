@@ -2,6 +2,7 @@ import 'reflect-metadata';
 import { NestFactory } from '@nestjs/core';
 import { AppModule } from '../app.module';
 import { JobsService } from './jobs.service';
+import { PaymentsService } from '../modules/payments/payments.service';
 import { ENV, Env } from '../config/env';
 
 async function main() {
@@ -9,6 +10,7 @@ async function main() {
     logger: ['error', 'warn', 'log'],
   });
   const jobs = app.get(JobsService);
+  const payments = app.get(PaymentsService);
   const env = app.get<Env>(ENV);
   let running = true;
   process.once('SIGINT', () => {
@@ -29,6 +31,11 @@ async function main() {
           code: (error as { code?: string }).code,
         }),
       );
+    }
+    try {
+      await payments.reconcileZaloPay();
+    } catch (error) {
+      console.error(JSON.stringify({ job: 'zalopay-query', error: (error as Error).name }));
     }
     if (running) await new Promise((resolve) => setTimeout(resolve, env.WORKER_INTERVAL_MS));
   }

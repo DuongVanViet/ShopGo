@@ -18,7 +18,9 @@ export class InventoryService {
     await storeAccess(this.db.pool, actor, storeId, ['MANAGER']);
     const items = await rows(
       this.db.pool,
-      `SELECT s.id,s.code,s.name,b.*,b.on_hand-b.reserved AS available FROM inventory_balances b JOIN skus s ON s.id=b.sku_id
+      `SELECT s.id,s.code,s.name,b.*,b.on_hand-b.reserved AS available,ss.price,ss.active,ss.version AS offer_version,
+      (SELECT count(*)::int FROM stock_alerts a WHERE a.store_id=b.store_id AND a.sku_id=b.sku_id) AS waiting_customers
+      FROM inventory_balances b JOIN skus s ON s.id=b.sku_id JOIN store_skus ss USING(store_id,sku_id)
       WHERE b.store_id=$1 AND ($2::text IS NULL OR s.name ILIKE '%'||$2||'%' OR s.code ILIKE '%'||$2||'%')
       AND (NOT $3::boolean OR b.on_hand-b.reserved<=5) AND ($4::uuid IS NULL OR s.id>$4) ORDER BY s.id LIMIT $5`,
       [storeId, input.q ?? null, input.lowStock ?? false, input.cursor ?? null, input.limit + 1],

@@ -12,6 +12,7 @@ import {
   Heart,
   Home,
   LogOut,
+  Menu,
   MessageCircle,
   Moon,
   PackageSearch,
@@ -20,6 +21,8 @@ import {
   Store,
   Sun,
   Tags,
+  ShieldCheck,
+  UserRound,
 } from 'lucide-react';
 import { useShop } from '@/store/shop';
 import { useTheme } from '@/store/theme';
@@ -28,6 +31,8 @@ import { StoreLocationDialog } from '@/components/maps/store-location-dialog';
 import { StorePicker } from '@/components/store-picker';
 import { isCustomerUser, landingForUser, navigationForUser } from '@/lib/access';
 import { AuthDialog } from '../auth-dialog';
+import { Modal } from '../ui';
+import { MascotAssistant } from '@/features/assistant/mascot-assistant';
 
 function NavigationIcon({ href }: { href: string }) {
   if (href === '/') return <Home size={18} aria-hidden="true" />;
@@ -35,6 +40,7 @@ function NavigationIcon({ href }: { href: string }) {
   if (href === '/tin-nhan') return <MessageCircle size={18} aria-hidden="true" />;
   if (href === '/soan-hang') return <Boxes size={18} aria-hidden="true" />;
   if (href === '/nhan-hang') return <ClipboardList size={18} aria-hidden="true" />;
+  if (href === '/he-thong') return <ShieldCheck size={18} aria-hidden="true" />;
   return <Store size={18} aria-hidden="true" />;
 }
 
@@ -43,9 +49,10 @@ export function Shell({ children }: { children: ReactNode }) {
     path = usePathname(),
     router = useRouter();
   const theme = useTheme();
+  const [menuOpen, setMenuOpen] = useState(false);
   const [headerSearch, setHeaderSearch] = useState(''),
     [headerSearchScope, setHeaderSearchScope] = useState<'all' | 'store'>('all');
-  const authPath = path === '/login' || path === '/register';
+  const authPath = path === '/login' || path === '/register' || path === '/quen-mat-khau';
   const total = shop.cart?.items.reduce((n, item) => n + item.quantity, 0) ?? 0;
   const canChoosePickupStore = isCustomerUser(shop.user);
   const customerExperience = !shop.user || canChoosePickupStore;
@@ -54,6 +61,14 @@ export function Shell({ children }: { children: ReactNode }) {
     (path === '/tin-nhan' && !customerExperience);
   const homeHref = shop.user ? landingForUser(shop.user) : '/';
   const navigation = navigationForUser(shop.user, !!shop.store);
+  const themeLabel =
+    theme.resolvedTheme === 'dark' ? 'Chuyển sang nền sáng' : 'Chuyển sang nền tối';
+  const ThemeIcon = theme.resolvedTheme === 'dark' ? Sun : Moon;
+  const logout = () =>
+    void shop.logout().catch(() => shop.notice('Đã đóng phiên trên trình duyệt.'));
+  useEffect(() => {
+    setMenuOpen(false);
+  }, [path, shop.user?.id]);
   useEffect(() => {
     if (!shop.store && headerSearchScope === 'store') setHeaderSearchScope('all');
   }, [shop.store, headerSearchScope]);
@@ -73,7 +88,7 @@ export function Shell({ children }: { children: ReactNode }) {
   return (
     <>
       <header
-        className={`header retail-header ${authPath ? 'auth-header' : customerExperience ? 'customer-header' : ''}`}
+        className={`header retail-header ${authPath ? 'auth-header' : customerExperience ? 'customer-header' : 'workspace-header'}`}
       >
         <div
           className={`container header-top retail-header-top ${authPath ? 'auth-header-top' : canChoosePickupStore ? '' : 'without-store-select'}`}
@@ -103,14 +118,10 @@ export function Shell({ children }: { children: ReactNode }) {
                 type="button"
                 className="icon-button theme-quick-toggle"
                 onClick={theme.toggleTheme}
-                title={
-                  theme.resolvedTheme === 'dark' ? 'Chuyển sang nền sáng' : 'Chuyển sang nền tối'
-                }
-                aria-label={
-                  theme.resolvedTheme === 'dark' ? 'Chuyển sang nền sáng' : 'Chuyển sang nền tối'
-                }
+                title={themeLabel}
+                aria-label={themeLabel}
               >
-                {theme.resolvedTheme === 'dark' ? <Sun size={17} /> : <Moon size={17} />}
+                <ThemeIcon size={17} />
               </button>
               <Link href={path === '/login' ? '/register' : '/login'} className="auth-header-cta">
                 {path === '/login' ? 'Tạo tài khoản' : 'Đăng nhập'}
@@ -118,6 +129,36 @@ export function Shell({ children }: { children: ReactNode }) {
             </div>
           ) : (
             <>
+              {operationalPage &&
+              !customerExperience &&
+              !shop.user?.isAdmin &&
+              shop.stores.length > 1 ? (
+                <label className="workspace-header-picker">
+                  <Store size={18} aria-hidden="true" />
+                  <span>Cửa hàng làm việc</span>
+                  <select
+                    value={shop.store?.id ?? ''}
+                    onChange={(event) => {
+                      const store = shop.stores.find(({ id }) => id === event.target.value);
+                      if (store) shop.setStore(store);
+                    }}
+                  >
+                    {shop.stores.map((store) => (
+                      <option key={store.id} value={store.id}>
+                        {store.name}
+                      </option>
+                    ))}
+                  </select>
+                </label>
+              ) : (
+                !customerExperience &&
+                shop.store && (
+                  <span className="workspace-header-store">
+                    <Store size={17} aria-hidden="true" />
+                    {shop.store.name}
+                  </span>
+                )
+              )}
               {canChoosePickupStore && (
                 <div className="store-select" data-testid="customer-store-select">
                   <StorePicker
@@ -170,15 +211,15 @@ export function Shell({ children }: { children: ReactNode }) {
                   </Link>
                 )}
                 {shop.user && customerExperience && (
-                  <button
-                    type="button"
+                  <Link
+                    href="/thong-bao"
                     className="icon-button retail-notification"
-                    aria-label="Thông báo · Sắp ra mắt"
-                    title="Thông báo · Sắp ra mắt"
-                    onClick={() => shop.notice('Trung tâm thông báo đang được hoàn thiện.')}
+                    aria-current={path === '/thong-bao' ? 'page' : undefined}
+                    aria-label="Thông báo"
+                    title="Thông báo"
                   >
                     <Bell size={19} />
-                  </button>
+                  </Link>
                 )}
                 {customerExperience && (
                   <Link
@@ -189,21 +230,19 @@ export function Shell({ children }: { children: ReactNode }) {
                   >
                     <ShoppingCart size={20} />
                     <span>Giỏ hàng</span>
-                    <b data-testid="cart-count">{total}</b>
+                    <b data-testid="cart-count" data-empty={total === 0}>
+                      {total}
+                    </b>
                   </Link>
                 )}
                 <button
                   type="button"
                   className="icon-button theme-quick-toggle"
                   onClick={theme.toggleTheme}
-                  title={
-                    theme.resolvedTheme === 'dark' ? 'Chuyển sang nền sáng' : 'Chuyển sang nền tối'
-                  }
-                  aria-label={
-                    theme.resolvedTheme === 'dark' ? 'Chuyển sang nền sáng' : 'Chuyển sang nền tối'
-                  }
+                  title={themeLabel}
+                  aria-label={themeLabel}
                 >
-                  {theme.resolvedTheme === 'dark' ? <Sun size={17} /> : <Moon size={17} />}
+                  <ThemeIcon size={17} />
                 </button>
                 {shop.user ? (
                   <Link
@@ -234,14 +273,21 @@ export function Shell({ children }: { children: ReactNode }) {
                   <button
                     title="Đăng xuất"
                     aria-label="Đăng xuất"
-                    className="icon-button"
-                    onClick={() =>
-                      void shop.logout().catch(() => shop.notice('Đã đóng phiên trên trình duyệt.'))
-                    }
+                    className="icon-button header-logout"
+                    onClick={logout}
                   >
                     <LogOut size={17} />
                   </button>
                 )}
+                <button
+                  type="button"
+                  className="compact-menu-trigger"
+                  aria-label="Mở menu ShopGo"
+                  aria-haspopup="dialog"
+                  onClick={() => setMenuOpen(true)}
+                >
+                  <Menu size={21} aria-hidden="true" />
+                </button>
               </div>
             </>
           )}
@@ -306,31 +352,11 @@ export function Shell({ children }: { children: ReactNode }) {
           </div>
         )}
       </header>
-      <main id="main-content" key={operationalPage ? shop.store?.id : undefined}>
-        {operationalPage &&
-          !customerExperience &&
-          !shop.user?.isAdmin &&
-          shop.stores.length > 1 && (
-            <div className="container operational-store-switch">
-              <label>
-                <Store size={18} aria-hidden="true" />
-                Cửa hàng làm việc
-                <select
-                  value={shop.store?.id ?? ''}
-                  onChange={(event) => {
-                    const store = shop.stores.find(({ id }) => id === event.target.value);
-                    if (store) shop.setStore(store);
-                  }}
-                >
-                  {shop.stores.map((store) => (
-                    <option key={store.id} value={store.id}>
-                      {store.name}
-                    </option>
-                  ))}
-                </select>
-              </label>
-            </div>
-          )}
+      <main
+        id="main-content"
+        className={!customerExperience && !authPath ? 'workspace-main' : undefined}
+        key={operationalPage ? shop.store?.id : undefined}
+      >
         {children}
       </main>
       {!authPath && (
@@ -344,11 +370,17 @@ export function Shell({ children }: { children: ReactNode }) {
                 <strong>
                   Shop<span>Go</span>
                 </strong>
-                <small>Siêu thị online</small>
+                <small>{customerExperience ? 'Siêu thị online' : 'Trung tâm vận hành'}</small>
               </span>
             </Link>
-            <p>Đặt hàng trước · Chọn giờ nhận · Không cần xếp hàng.</p>
-            <Link href="/huong-dan">Hướng dẫn Click & Collect</Link>
+            {customerExperience ? (
+              <>
+                <p>Đặt hàng trước · Chọn giờ nhận · Không cần xếp hàng.</p>
+                <Link href="/huong-dan">Hướng dẫn Click & Collect</Link>
+              </>
+            ) : (
+              <Link href={homeHref}>Về trang làm việc</Link>
+            )}
           </div>
         </footer>
       )}
@@ -366,6 +398,55 @@ export function Shell({ children }: { children: ReactNode }) {
         </div>
       )}
       <AuthDialog />
+      {!authPath && (
+        <Modal open={menuOpen} title="Menu ShopGo" onClose={() => setMenuOpen(false)}>
+          <div className="compact-menu-actions">
+            {shop.user ? (
+              <Link href="/tai-khoan" onClick={() => setMenuOpen(false)}>
+                <UserRound /> Hồ sơ của {shop.user.displayName}
+              </Link>
+            ) : (
+              <Link href="/register" onClick={() => setMenuOpen(false)}>
+                <UserRound /> Tạo tài khoản
+              </Link>
+            )}
+            {customerExperience && (
+              <>
+                {shop.user && (
+                  <Link href="/thong-bao" onClick={() => setMenuOpen(false)}>
+                    <Bell /> Thông báo
+                  </Link>
+                )}
+                <Link href="/yeu-thich" onClick={() => setMenuOpen(false)}>
+                  <Heart /> Yêu thích
+                </Link>
+                <Link href="/huong-dan" onClick={() => setMenuOpen(false)}>
+                  <CircleHelp /> Hướng dẫn nhận hàng
+                </Link>
+              </>
+            )}
+            <button type="button" onClick={theme.toggleTheme}>
+              <ThemeIcon /> {themeLabel}
+            </button>
+            {shop.user && (
+              <button
+                type="button"
+                onClick={() => {
+                  setMenuOpen(false);
+                  logout();
+                }}
+              >
+                <LogOut /> Đăng xuất
+              </button>
+            )}
+          </div>
+        </Modal>
+      )}
+      {canChoosePickupStore &&
+        !authPath &&
+        !operationalPage &&
+        path !== '/he-thong' &&
+        !path.startsWith('/seller/') && <MascotAssistant key={shop.user!.id} />}
     </>
   );
 }

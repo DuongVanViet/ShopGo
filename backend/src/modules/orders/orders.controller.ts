@@ -25,6 +25,7 @@ export class OrdersController {
             paymentMethod: z.enum(['ONLINE', 'PAY_AT_PICKUP']),
             expectedCartVersion: version,
             expectedStoreId: uuid.optional(),
+            substitutionSkuIds: z.array(uuid).optional(),
           })
           .strict(),
         body,

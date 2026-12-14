@@ -77,6 +77,9 @@ export default function LocationPicker({
   useEffect(() => {
     setLatitude(value ? value.latitude.toFixed(6) : '');
     setLongitude(value ? value.longitude.toFixed(6) : '');
+    setCoordinateError('');
+  }, [value]);
+  useEffect(() => {
     if (!ready || !map.current || !value) return;
     const instance = map.current;
     void import('leaflet').then((L) => {
@@ -143,8 +146,8 @@ export default function LocationPicker({
     );
   }
   function applyCoordinates() {
-    const lat = Number(latitude),
-      lng = Number(longitude);
+    const lat = Number(latitude.trim().replace(',', '.')),
+      lng = Number(longitude.trim().replace(',', '.'));
     if (
       !latitude.trim() ||
       !longitude.trim() ||
@@ -241,7 +244,10 @@ export default function LocationPicker({
                 }
               }}
               value={latitude}
-              onChange={(event) => setLatitude(event.target.value)}
+              onChange={(event) => {
+                setLatitude(event.target.value);
+                setCoordinateError('');
+              }}
               inputMode="decimal"
               placeholder="10.776900"
             />
@@ -258,7 +264,10 @@ export default function LocationPicker({
                 }
               }}
               value={longitude}
-              onChange={(event) => setLongitude(event.target.value)}
+              onChange={(event) => {
+                setLongitude(event.target.value);
+                setCoordinateError('');
+              }}
               inputMode="decimal"
               placeholder="106.700900"
             />

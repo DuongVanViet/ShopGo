@@ -28,7 +28,8 @@ export class FavoritesService {
     return rows(
       this.db.pool,
       `SELECT s.id,s.code,s.name,s.unit,${storePriceFields},
-        coalesce(b.on_hand-b.reserved,0) AS available,
+        coalesce(b.on_hand-b.reserved,0) AS available, ss.lot_parent_id,
+        (ss.lot_parent_id IS NOT NULL OR EXISTS(SELECT 1 FROM store_skus l WHERE l.store_id=ss.store_id AND l.lot_parent_id=ss.sku_id)) AS has_lots,
         (${sellableOffer}) AS sellable,
         CASE WHEN pi.storage_key IS NULL THEN NULL ELSE '/api/v1/media/products/'||pi.storage_key END AS image_url,
         jsonb_build_object('id',st.id,'code',st.code,'name',st.name,

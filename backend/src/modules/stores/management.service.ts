@@ -226,7 +226,7 @@ export class ManagementService {
        LEFT JOIN categories c ON c.id=p.category_id
        LEFT JOIN product_images pi ON pi.product_id=p.id
        JOIN inventory_balances b ON b.store_id=ss.store_id AND b.sku_id=ss.sku_id
-       WHERE ss.store_id=$1 AND ($2::uuid IS NULL OR s.id>$2) ORDER BY s.id LIMIT $3`,
+       WHERE ss.store_id=$1 AND ss.lot_parent_id IS NULL AND ($2::uuid IS NULL OR s.id>$2) ORDER BY s.id LIMIT $3`,
       [storeId, input.cursor ?? null, input.limit + 1],
     );
     return paginate(items, input.limit);
@@ -307,6 +307,8 @@ export class ManagementService {
             404,
           );
           expected(old, input.expectedVersion);
+          if (old.lot_parent_id)
+            fail('LOT_MANAGED_SEPARATELY', 'Chỉnh lô trong mục Tồn kho của cửa hàng.', 422);
           const discount =
             input.discount === undefined
               ? old.sale_price === null
@@ -732,9 +734,20 @@ export class ManagementService {
           expected(old, input.expectedVersion);
           if (old.sale_price !== null && input.price <= old.sale_price)
             fail('INVALID_DISCOUNT', 'Hãy tắt hoặc cập nhật giá giảm trước khi đổi giá gốc.', 422);
+          if (
+            old.lot_parent_id &&
+            input.active &&
+            !(await one(tx, 'SELECT 1 FROM store_skus WHERE store_id=$1 AND sku_id=$2 AND active', [
+              storeId,
+              old.lot_parent_id,
+            ]))
+          )
+            fail('PRODUCT_INACTIVE', 'Mở bán lại sản phẩm gốc trước khi mở bán lô.', 422);
           const updated = await one(
             tx,
-            'UPDATE store_skus SET price=$3,active=$4,version=version+1,updated_at=now() WHERE store_id=$1 AND sku_id=$2 RETURNING *',
+            `UPDATE store_skus SET price=$3,active=$4,
+              paused_by_parent=CASE WHEN active IS DISTINCT FROM $4 THEN false ELSE paused_by_parent END,
+              version=version+1,updated_at=now() WHERE store_id=$1 AND sku_id=$2 RETURNING *`,
             [storeId, skuId, input.price, input.active],
           );
           await audit(tx, actor.id, 'catalog.price.update', 'sku', skuId, requestId, {

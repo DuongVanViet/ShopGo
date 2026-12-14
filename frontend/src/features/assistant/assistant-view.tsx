@@ -1,45 +1,79 @@
 'use client';
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
+import Link from 'next/link';
 import { Check, ClipboardList, Plus, Send, Sparkles, Trash2 } from 'lucide-react';
 import { useShop } from '@/store/shop';
 import { useResource } from '@/hooks/use-resource';
-import { api } from '@/lib/api';
+import { api, query } from '@/lib/api';
 import { money } from '@/lib/format';
 import type { Page, Product, Proposal } from '@/types';
-import { AccessGate, ErrorBox, PageTitle } from '@/components/ui';
+import { AccessGate, Empty, ErrorBox, PageTitle } from '@/components/ui';
+import { StorePicker } from '@/components/store-picker';
+import { isCustomerUser } from '@/lib/access';
+import { confirmAssistantCart } from './assistant-client';
+import { getMascotReply, type MascotReply } from './mascot-replies';
+import { CustomerToolForm } from './customer-form';
+import { ShoppingInput } from './shopping-input';
 
 export function AssistantView() {
-  const shop = useShop(),
-    products = useResource<Page<Product>>(
-      shop.store ? `/stores/${shop.store.id}/products?inStock=true&limit=100` : null,
+  const { store, user } = useShop();
+  if (user && !isCustomerUser(user))
+    return (
+      <div className="container narrow">
+        <Empty title="Mầm dành cho khách mua hàng">
+          <Link href="/">Về trang chủ</Link>
+        </Empty>
+      </div>
     );
-  const [items, setItems] = useState<{ skuId: string; quantity: number }[]>([]),
+  if (!store || !user)
+    return (
+      <AccessGate>
+        <div className="container narrow">
+          <Empty title="Chọn cửa hàng để lập giỏ cùng Mầm">
+            <StorePicker />
+          </Empty>
+        </div>
+      </AccessGate>
+    );
+  return <AssistantForm key={JSON.stringify([user?.id, store?.id])} />;
+}
+
+function AssistantForm() {
+  const shop = useShop();
+  const [term, setTerm] = useState('');
+  const [cursors, setCursors] = useState<string[]>([]);
+  const products = useResource<Page<Product>>(
+    shop.store
+      ? `/stores/${shop.store.id}/products?${query({ q: term.trim(), inStock: true, limit: 20, cursor: cursors.at(-1) })}`
+      : null,
+  );
+  const [items, setItems] = useState<{ skuId: string; name: string; quantity: number }[]>([]),
     [sku, setSku] = useState(''),
     [quantity, setQuantity] = useState(1),
     [budget, setBudget] = useState(300000),
     [proposal, setProposal] = useState<Proposal | null>(null),
     [error, setError] = useState<unknown>(null),
     [busy, setBusy] = useState(false),
-    [conversation, setConversation] = useState<string | null>(null),
     [question, setQuestion] = useState(''),
-    [answer, setAnswer] = useState('');
-  useEffect(() => {
-    setItems([]);
-    setProposal(null);
-    setConversation(null);
-    setAnswer('');
-    setError(null);
-  }, [shop.user?.id, shop.store?.id]);
+    [reply, setReply] = useState<MascotReply | null>(null);
+  const conversation = useRef<string | null>(null),
+    pending = useRef<AbortController | null>(null);
+  useEffect(() => () => pending.current?.abort(), []);
   async function propose() {
     if (!shop.store) return;
     setBusy(true);
     setError(null);
+    setProposal(null);
     try {
       setProposal(
         await api<Proposal>('/assistant/proposals', {
           method: 'POST',
           token: shop.token,
-          body: { storeId: shop.store.id, items, budget },
+          body: {
+            storeId: shop.store.id,
+            items: items.map(({ skuId, quantity }) => ({ skuId, quantity })),
+            budget,
+          },
         }),
       );
     } catch (e) {
@@ -49,22 +83,14 @@ export function AssistantView() {
     }
   }
   async function apply() {
-    if (!proposal) return;
+    if (!proposal || !shop.store) return;
     setBusy(true);
     setError(null);
     try {
-      await api(`/assistant/proposals/${proposal.id}/apply`, {
-        method: 'POST',
-        token: shop.token,
-        idempotent: true,
-        body: {
-          confirmationToken: proposal.confirmationToken,
-          expectedCartVersion: proposal.expectedCartVersion,
-        },
-      });
-      await shop.refreshCart();
+      await confirmAssistantCart(proposal, shop.store.id, shop.token);
       setProposal(null);
       setItems([]);
+      await shop.refreshCart();
       shop.notice('Đã thêm các món bạn xác nhận vào giỏ.');
     } catch (e) {
       setError(e);
@@ -76,24 +102,23 @@ export function AssistantView() {
     if (!shop.store) return;
     setBusy(true);
     setError(null);
+    setProposal(null);
+    setReply(null);
     try {
-      let id = conversation;
-      if (!id) {
-        id = (
-          await api<{ id: string }>('/assistant/conversations', {
-            method: 'POST',
-            token: shop.token,
-            body: { storeId: shop.store.id },
-          })
-        ).id;
-        setConversation(id);
-      }
-      const reply = await api<{ answer: string; proposal: Proposal | null }>(
-        `/assistant/conversations/${id}/messages`,
-        { method: 'POST', token: shop.token, body: { message: question, budget } },
+      const ctl = new AbortController();
+      pending.current = ctl;
+      const result = await getMascotReply(
+        question,
+        'chat',
+        shop.store,
+        shop.token,
+        conversation,
+        ctl.signal,
+        budget,
       );
-      setAnswer(reply.answer);
-      setProposal(reply.proposal);
+      ctl.signal.throwIfAborted();
+      setReply(result);
+      setProposal(result.proposal ?? null);
     } catch (e) {
       setError(e);
     } finally {
@@ -122,6 +147,7 @@ export function AssistantView() {
                   type="number"
                   min={1}
                   max={1000000000000}
+                  disabled={busy}
                   value={budget}
                   onChange={(e) => {
                     setBudget(Number(e.target.value));
@@ -129,10 +155,25 @@ export function AssistantView() {
                   }}
                 />
               </label>
+              <label>
+                Tìm món trong cửa hàng
+                <input
+                  type="search"
+                  maxLength={100}
+                  value={term}
+                  onChange={(e) => {
+                    setTerm(e.target.value);
+                    setCursors([]);
+                    setSku('');
+                  }}
+                />
+              </label>
               <form
                 className="form-stack"
                 onSubmit={(e) => {
                   e.preventDefault();
+                  const selected = products.data?.items.find((p) => p.id === sku);
+                  if (!selected || busy) return;
                   setItems((old) => {
                     const exists = old.find((item) => item.skuId === sku);
                     return exists
@@ -141,7 +182,7 @@ export function AssistantView() {
                             ? { ...item, quantity: Math.min(1000, item.quantity + quantity) }
                             : item,
                         )
-                      : [...old, { skuId: sku, quantity }];
+                      : [...old, { skuId: sku, name: selected.name, quantity }];
                   });
                   setProposal(null);
                 }}
@@ -157,6 +198,38 @@ export function AssistantView() {
                     ))}
                   </select>
                 </label>
+                {products.data && !products.data.items.length && (
+                  <small>Chưa tìm thấy món còn hàng phù hợp.</small>
+                )}
+                {(cursors.length > 0 || products.data?.nextCursor) && (
+                  <div className="row">
+                    <button
+                      className="text-button"
+                      type="button"
+                      disabled={!cursors.length}
+                      onClick={() => {
+                        setCursors((c) => c.slice(0, -1));
+                        setSku('');
+                      }}
+                    >
+                      Trang trước
+                    </button>
+                    <button
+                      className="text-button"
+                      type="button"
+                      disabled={!products.data?.nextCursor}
+                      onClick={() => {
+                        const cursor = products.data?.nextCursor;
+                        if (cursor) {
+                          setCursors((c) => [...c, cursor]);
+                          setSku('');
+                        }
+                      }}
+                    >
+                      Trang sau
+                    </button>
+                  </div>
+                )}
                 <div className="row">
                   <label style={{ width: 120 }}>
                     Số lượng
@@ -172,7 +245,9 @@ export function AssistantView() {
                   <button
                     className="button secondary"
                     style={{ alignSelf: 'end' }}
-                    disabled={!sku || items.length >= 20}
+                    disabled={
+                      busy || !sku || (items.length >= 20 && !items.some((i) => i.skuId === sku))
+                    }
                   >
                     <Plus size={16} />
                     Thêm vào danh sách
@@ -182,12 +257,12 @@ export function AssistantView() {
               {items.map((item) => (
                 <div className="row between" key={item.skuId}>
                   <span>
-                    {item.quantity} ×{' '}
-                    {products.data?.items.find((product) => product.id === item.skuId)?.name}
+                    {item.quantity} × {item.name}
                   </span>
                   <button
                     className="icon-button"
                     aria-label="Bỏ món khỏi danh sách"
+                    disabled={busy}
                     onClick={() => {
                       setItems((old) => old.filter((i) => i.skuId !== item.skuId));
                       setProposal(null);
@@ -211,9 +286,10 @@ export function AssistantView() {
                 Hỏi trợ lý mua sắm
               </h2>
               <p className="muted">
-                Trợ lý hoạt động khi AI service được cấu hình. Bạn vẫn có thể thử danh sách dự kiến
-                phía trên khi chưa có AI.
+                Nhắn tên món, số lượng hoặc ngân sách. Câu hỏi có thể được gửi tới dịch vụ AI. Bạn
+                nên bỏ qua thông tin cá nhân.
               </p>
+              <ShoppingInput token={shop.token} disabled={busy} onDraft={setQuestion} />
               <form
                 className="form-stack"
                 onSubmit={(e) => {
@@ -236,7 +312,22 @@ export function AssistantView() {
                   Gửi câu hỏi
                 </button>
               </form>
-              {answer && <div className="chat-message">{answer}</div>}
+              {reply && (
+                <div className="chat-message" role="status">
+                  <p>{reply.text}</p>
+                  {reply.form && <CustomerToolForm tool={reply.form} close={() => {}} />}
+                  {reply.links?.map((link) => (
+                    <p key={link.href}>
+                      <Link href={link.href}>
+                        {link.title} · {link.detail}
+                      </Link>
+                    </p>
+                  ))}
+                  {!!reply.sources?.length && (
+                    <small>Nguồn: {reply.sources.map((s) => s.title).join(' · ')}</small>
+                  )}
+                </div>
+              )}
             </section>
           </div>
           <aside className="panel summary">

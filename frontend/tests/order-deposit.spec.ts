@@ -143,6 +143,124 @@ async function login(page: Page, identifier: string) {
   await page.getByRole('button', { name: 'Đăng nhập tài khoản', exact: true }).click();
 }
 
+test('ZaloPay checkout opens the provider and reads payment status from the order on return', async ({
+  page,
+}) => {
+  const checkout = 'https://gateway.zalopay.vn/openinapp?order=browser-test';
+  let paid = false;
+  await page.route('**/api/v1/**', async (route) => {
+    const path = new URL(route.request().url()).pathname.replace('/api/v1', '');
+    if (path === '/auth/login') return fulfill(route, { accessToken: customerId + '-token' });
+    if (path === '/me') return fulfill(route, customer);
+    if (path === '/orders/' + orderId)
+      return fulfill(
+        route,
+        depositOrder(
+          paid
+            ? {
+                status: 'CONFIRMED',
+                version: 2,
+                amountPaid: deposit,
+                amountRemaining: remaining,
+                paymentStatus: 'PARTIALLY_PAID',
+              }
+            : {},
+        ),
+      );
+    if (path === '/orders/' + orderId + '/payment-attempts')
+      return fulfill(
+        route,
+        {
+          id: attemptId,
+          provider: 'zalopay',
+          providerReference: 'test-reference',
+          amount: deposit,
+          status: 'PENDING',
+          checkoutUrl: checkout,
+          gatewayEnvironment: 'production',
+        },
+        201,
+      );
+    if (path === '/categories') return fulfill(route, []);
+    return fulfill(route, { items: [], nextCursor: null });
+  });
+  // Intercept checkout locally so the test never contacts ZaloPay.
+  await page.route(checkout, (route) =>
+    route.fulfill({ contentType: 'text/html', body: 'ZaloPay checkout' }),
+  );
+  await login(page, customer.emailNormalized);
+  await expect(page).toHaveURL(/\/$/);
+  const orderPath = '/don-hang/' + orderId;
+  await page.goto(orderPath);
+  await page.getByRole('button', { name: 'Tiếp tục thanh toán' }).click();
+  await expect(page.getByRole('button', { name: 'Thanh toán mô phỏng' })).toHaveCount(0);
+  await page.getByRole('link', { name: 'Thanh toán qua ZaloPay' }).click();
+  await expect(page).toHaveURL(checkout);
+  await page.goto(orderPath + '?status=1');
+  await expect(page.getByRole('button', { name: 'Tiếp tục thanh toán' })).toBeVisible();
+  paid = true;
+  await expect(page.getByRole('button', { name: 'Tiếp tục thanh toán' })).toHaveCount(0);
+});
+
+test('checkout distinguishes disabled payments from an uncertain order result', async ({
+  page,
+}) => {
+  let available = false;
+  let requests = 0;
+  let orderError = 'PAYMENT_UNAVAILABLE';
+  await page.route('**/api/v1/**', async (route) => {
+    const path = new URL(route.request().url()).pathname.replace('/api/v1', '');
+    if (path === '/auth/login') return fulfill(route, { accessToken: customerId + '-token' });
+    if (path === '/me') return fulfill(route, customer);
+    if (path === '/stores') return fulfill(route, { items: [store], nextCursor: null });
+    if (path === '/stores/' + store.id) return fulfill(route, store);
+    if (path === '/stores/' + store.id + '/slots') return fulfill(route, [slot]);
+    if (path === '/categories') return fulfill(route, []);
+    if (path === '/cart')
+      return fulfill(route, {
+        id: cartId,
+        storeId: store.id,
+        version: 4,
+        items: [{ skuId, name: 'Sữa', code: 'TEST', price: total, quantity: 1, available: 10 }],
+      });
+    if (path === '/checkout/quotes')
+      return fulfill(route, { ...quote, onlinePaymentAvailable: available }, 201);
+    if (path === '/orders' && route.request().method() === 'POST') {
+      requests++;
+      return route.fulfill({
+        status: 503,
+        json: { error: { code: orderError, message: 'Dịch vụ tạm thời gián đoạn.' } },
+      });
+    }
+    return fulfill(route, { items: [], nextCursor: null });
+  });
+  await login(page, customer.emailNormalized);
+  await expect(page).toHaveURL(/\/$/);
+  await choosePickupStore(page, store.name);
+  await page.goto('/thanh-toan');
+  await page.locator('input[name=slot]').first().check();
+  await page.getByRole('button', { name: 'Xem tổng thanh toán' }).click();
+  const unavailable = page.getByText('ShopGo tạm thời chưa nhận thanh toán online.', {
+    exact: false,
+  });
+  const retry = page.getByRole('button', { name: 'Kiểm tra lại thanh toán' });
+  const place = page.getByRole('button', { name: /Đặt đơn & tiếp tục/ });
+  const recover = page.getByRole('button', { name: 'Kiểm tra lại giao dịch' });
+  await expect(unavailable).toBeVisible();
+  await expect(place).toHaveCount(0);
+  expect(requests).toBe(0);
+  available = true;
+  await retry.click();
+  await place.click();
+  await expect(unavailable).toBeVisible();
+  await expect(recover).toHaveCount(0);
+  expect(requests).toBe(1);
+  orderError = 'INTERNAL_ERROR';
+  await retry.click();
+  await place.click();
+  await expect(recover).toBeVisible();
+});
+
 test('customer defaults to the rounded 15% deposit, can choose full online, and confirms sandbox payment', async ({
   page,
 }) => {
@@ -265,7 +383,9 @@ test('customer defaults to the rounded 15% deposit, can choose full online, and 
   await choosePickupStore(page, store.name);
   await page.getByRole('link', { name: /Giỏ hàng/ }).click();
   await page.getByRole('link', { name: 'Tiếp tục đặt hàng', exact: true }).click();
-  await expect(page.getByText('Sản phẩm kiểm thử đặt cọc', { exact: true })).toBeVisible();
+  await expect(
+    page.getByRole('complementary').getByText('1 × Sản phẩm kiểm thử đặt cọc', { exact: true }),
+  ).toBeVisible();
 
   await page.getByRole('radio', { name: /Còn 19 suất/ }).check();
   await expect(page.locator('.retail-slot-option small')).toHaveText(/16[\/-]11[\/-]2026/);

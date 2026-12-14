@@ -5,13 +5,14 @@ import request from 'supertest';
 import { randomUUID } from 'node:crypto';
 import { Pool } from 'pg';
 import type { INestApplication } from '@nestjs/common';
-import { migrate } from '../src/database/migrate';
+import { migrate, migrationFiles } from '../src/database/migrate';
 import { Db, one } from '../src/database/db';
 import { hash, hmac } from '../src/common/crypto';
 import { JobsService } from '../src/jobs/jobs.service';
+import { PaymentsService } from '../src/modules/payments/payments.service';
 import { ENV, Env } from '../src/config/env';
 import { createServer } from 'node:http';
-import { mkdtemp, readdir, rm } from 'node:fs/promises';
+import { mkdtemp, readFile, readdir, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 const schema = `shopgo_test_${randomUUID().replaceAll('-', '')}`;
@@ -72,6 +73,10 @@ async function quote(role: Role = 'customer', voucherCode?: string) {
       ...(voucherCode ? { voucherCode } : {}),
     })
     .expect(201);
+  assert.equal(
+    response.body.data.onlinePaymentAvailable,
+    app.get<Env>(ENV).PAYMENT_MODE !== 'disabled',
+  );
   return {
     quoteId: response.body.data.id,
     paymentMethod: 'PAY_AT_PICKUP',
@@ -174,6 +179,12 @@ describe('ShopGo PostgreSQL integration', () => {
     root = new Pool({ connectionString: base });
     await root.query(`CREATE SCHEMA ${schema}`);
     process.env.NODE_ENV = 'test';
+    delete process.env.GEMINI_API_KEY;
+    delete process.env.AI_SERVICE_URL;
+    delete process.env.AI_SERVICE_TOKEN;
+    delete process.env.RESEND_API_KEY;
+    delete process.env.RESET_EMAIL_FROM;
+    process.env.EMAIL_OTP_LOCAL = 'false';
     process.env.DATABASE_URL = url.toString();
     process.env.AUTH_SECRET = 'integration-secret-at-least-32-characters';
     process.env.OTP_MODE = 'local';
@@ -274,6 +285,415 @@ describe('ShopGo PostgreSQL integration', () => {
         checksum,
       ]);
     }
+  });
+  it('allocates two dated lots in expiry order, splits prices, holds the last discounted units and restores them on cancellation', async () => {
+    const prefix = '/stores/' + ids.store + '/work/stock/' + ids.sku,
+      path = '/cart/products/' + ids.sku + '/lots';
+    const date = (days: number) =>
+      new Date(Date.now() + days * 86400000).toISOString().slice(0, 10);
+    const receive = (
+      code: string,
+      days: number,
+      quantity: number,
+      salePrice: number | null,
+      source: string,
+    ) =>
+      api('manager')
+        .post(prefix + '/lots')
+        .set('Idempotency-Key', key())
+        .send({ code, expiresOn: date(days), quantity, salePrice, source })
+        .expect(201);
+    const later = (await receive('L30', 8, 20, null, 'RECEIPT')).body.data.skuId;
+    const early = (await receive('L25', 3, 5, 6000, 'ON_HAND')).body.data.skuId;
+    await api('picker').get(prefix).expect(403);
+    await api('manager')
+      .put(prefix + '/shelf')
+      .send({ zone: 'Sữa', aisle: 'B', bin: '3', expectedVersion: 1 })
+      .expect(200);
+    const preview = (await api().post(path).send({ storeId: ids.store, quantity: 6 }).expect(201))
+      .body.data;
+    assert.deepEqual(
+      preview.items.map((i: any) => [i.skuId, i.quantity, i.price]),
+      [
+        [early, 5, 6000],
+        [later, 1, 10000],
+      ],
+    );
+    assert.equal(preview.total, 40000);
+    const reqKey = key();
+    for (let i = 0; i < 2; i++)
+      await api()
+        .post(path)
+        .set('Idempotency-Key', reqKey)
+        .send({ storeId: ids.store, quantity: 6, confirmation: preview.confirmation })
+        .expect(201);
+    const cart = (await api().get('/cart?storeId=' + ids.store)).body.data;
+    assert.equal(cart.items.length, 2);
+    const quote = (
+      await api()
+        .post('/checkout/quotes')
+        .send({ cartId: cart.id, cartVersion: cart.version, slotId: ids.slot })
+        .expect(201)
+    ).body.data;
+    const placed = (
+      await api()
+        .post('/orders')
+        .set('Idempotency-Key', key())
+        .send({
+          quoteId: quote.id,
+          expectedCartVersion: cart.version,
+          paymentMethod: 'PAY_AT_PICKUP',
+        })
+        .expect(201)
+    ).body.data;
+    assert.equal(placed.total, 40000);
+    assert.equal(placed.amountDueNow, 6000);
+    const offer = '/stores/' + ids.store + '/products/' + early;
+    assert.equal((await api().get(offer)).body.data.price, 10000);
+    const staff = (await api('manager').get('/orders/' + placed.id)).body.data;
+    assert.deepEqual(
+      staff.items.map((i: any) => [i.lotCode, i.bin]),
+      [
+        ['L25', '3'],
+        ['L30', '3'],
+      ],
+    );
+    await api()
+      .post('/orders/' + placed.id + '/cancel')
+      .set('Idempotency-Key', key())
+      .send({ expectedVersion: placed.version, reason: 'Đổi kế hoạch' })
+      .expect(201);
+    assert.equal((await api().get(offer)).body.data.price, 6000);
+    const activeCart = (await api().get('/cart?storeId=' + ids.store)).body.data;
+    const changed = (
+      await api()
+        .put('/cart/items/' + early)
+        .send({ storeId: ids.store, quantity: 1, expectedVersion: activeCart.version })
+        .expect(200)
+    ).body.data;
+    const q = (
+      await api()
+        .post('/checkout/quotes')
+        .send({ cartId: changed.id, cartVersion: changed.version, slotId: ids.slot })
+        .expect(201)
+    ).body.data;
+    const second = (
+      await api()
+        .post('/orders')
+        .set('Idempotency-Key', key())
+        .send({ quoteId: q.id, expectedCartVersion: changed.version, paymentMethod: 'ONLINE' })
+        .expect(201)
+    ).body.data;
+    const payment = await sandbox(second);
+    await webhook(payment.body, payment.timestamp).expect(200);
+    const path2 = '/stores/' + ids.store + '/orders/' + second.id;
+    const confirmed = (await api().get('/orders/' + second.id)).body.data;
+    const picking = (
+      await api('picker')
+        .post(path2 + '/claim')
+        .set('Idempotency-Key', key())
+        .send({ expectedVersion: confirmed.version })
+        .expect(201)
+    ).body.data;
+    const pick = (lotCode: string) =>
+      api('picker')
+        .put(path2 + '/picking-items/' + picking.items[0].id)
+        .set('Idempotency-Key', key())
+        .send({
+          barcode: 'BAR-TEST',
+          lotCode,
+          pickedQuantity: 1,
+          expectedVersion: picking.version,
+        });
+    await pick('L30').expect(422);
+    const correct = (await pick('L25').expect(200)).body.data;
+    await db.pool.query('UPDATE store_skus SET expires_on=current_date-1 WHERE sku_id=$1', [early]);
+    const expired = await api('picker')
+      .post(path2 + '/ready')
+      .set('Idempotency-Key', key())
+      .send({ expectedVersion: correct.version })
+      .expect(409);
+    assert.equal(expired.body.error.code, 'LOT_EXPIRED');
+    await db.pool.query('UPDATE store_skus SET active=false WHERE store_id=$1 AND sku_id=$2', [
+      ids.store,
+      ids.sku,
+    ]);
+    assert.equal(
+      (await one(db.pool, 'SELECT active FROM store_skus WHERE sku_id=$1', [later]))!.active,
+      false,
+    );
+  });
+  it('recovers previously suspended lots and merges old subscriptions when upgrading from 017', async () => {
+    const tx = await root.connect();
+    const sql = (name: string) =>
+      readFile(join(__dirname, '../src/database/migrations', name), 'utf8');
+    const legacy = schema + '_legacy';
+    const good = randomUUID(),
+      manual = randomUUID();
+    try {
+      await tx.query('BEGIN');
+      await tx.query('CREATE SCHEMA ' + legacy);
+      await tx.query('SET LOCAL search_path TO ' + legacy);
+      for (const name of migrationFiles().filter((n) => n < '018')) await tx.query(await sql(name));
+      await tx.query("INSERT INTO users(id,display_name) VALUES($1,'Customer')", [ids.customer]);
+      await tx.query("INSERT INTO stores(id,code,name,address) VALUES($1,'S','Shop','Address')", [
+        ids.store,
+      ]);
+      await tx.query("INSERT INTO products(id,name) VALUES($1,'Product')", [ids.product]);
+      await tx.query(
+        "INSERT INTO skus(id,product_id,code,name) SELECT sku,$2,sku::text,'Product' FROM unnest($1::uuid[]) sku",
+        [[ids.sku, good, manual], ids.product],
+      );
+      await tx.query('INSERT INTO store_skus(store_id,sku_id,price) VALUES($1,$2,10000)', [
+        ids.store,
+        ids.sku,
+      ]);
+      await tx.query(
+        `INSERT INTO store_skus(store_id,sku_id,price,lot_parent_id,lot_code,expires_on,active)
+        SELECT $1,sku,10000,$2,sku::text,current_date+5,sku<>$4::uuid FROM unnest($3::uuid[]) sku`,
+        [ids.store, ids.sku, [good, manual], manual],
+      );
+      await tx.query('UPDATE store_skus SET active=false WHERE sku_id=$1', [ids.sku]);
+      await tx.query('UPDATE store_skus SET active=true WHERE sku_id=$1', [ids.sku]);
+      await tx.query(
+        `INSERT INTO audit_logs(action,entity_type,entity_id,details,request_id)
+        VALUES ('catalog.product.update','sku',$1,$2,'close'),('catalog.price.update','sku',$3,$4,'manual')`,
+        [
+          ids.sku,
+          { storeId: ids.store, after: { active: false } },
+          manual,
+          { storeId: ids.store, active: false },
+        ],
+      );
+      await tx.query(
+        'INSERT INTO stock_alerts(user_id,store_id,sku_id) SELECT $1,$2,sku FROM unnest($3::uuid[]) sku',
+        [ids.customer, ids.store, [ids.sku, good, manual]],
+      );
+      await tx.query(await sql('018_store_lot_recovery.sql'));
+      assert.equal(
+        (await one(tx, 'SELECT active FROM store_skus WHERE sku_id=$1', [good]))!.active,
+        true,
+      );
+      assert.equal(
+        (await one(tx, 'SELECT active FROM store_skus WHERE sku_id=$1', [manual]))!.active,
+        false,
+      );
+      assert.deepEqual((await tx.query('SELECT sku_id FROM stock_alerts')).rows, [
+        { sku_id: ids.sku },
+      ]);
+    } finally {
+      await tx.query('ROLLBACK');
+      tx.release();
+    }
+  });
+
+  it('restores eligible lots when relisting a product and lets managers price hidden stock', async () => {
+    const base = '/stores/' + ids.store;
+    async function receive(code: string) {
+      const res = await api('manager')
+        .post(base + '/work/stock/' + ids.sku + '/lots')
+        .set('Idempotency-Key', key())
+        .send({
+          code,
+          expiresOn: new Date(Date.now() + 7 * 86400000).toISOString().slice(0, 10),
+          quantity: 5,
+          salePrice: 6000,
+          source: 'RECEIPT',
+        })
+        .expect(201);
+      return res.body.data.skuId as string;
+    }
+    const kept = await receive('ACTIVE'),
+      manual = await receive('MANUAL'),
+      expired = await receive('EXPIRED');
+    async function edit(skuId: string, active: boolean, price = 10000) {
+      const inventory = (
+        await api('manager')
+          .get(base + '/inventory')
+          .expect(200)
+      ).body.data.items;
+      const row = inventory.find((item: any) => item.skuId === skuId);
+      return (
+        await api('manager')
+          .put(base + '/products/' + skuId)
+          .set('Idempotency-Key', key())
+          .send({ price, active, expectedVersion: row.offerVersion })
+          .expect(200)
+      ).body.data;
+    }
+    await edit(manual, false);
+    await edit(ids.sku, false);
+    await api()
+      .get(base + '/products/' + kept)
+      .expect(404);
+    const changed = await edit(kept, false, 12000);
+    assert.equal(changed.price, 12000);
+    await db.pool.query('UPDATE store_skus SET expires_on=current_date-1 WHERE sku_id=$1', [
+      expired,
+    ]);
+    await edit(ids.sku, true);
+    const offered = (
+      await api()
+        .get(base + '/products/' + kept)
+        .expect(200)
+    ).body.data;
+    assert.equal(offered.price, 6000);
+    assert.equal(offered.originalPrice, 12000);
+    await api()
+      .get(base + '/products/' + manual)
+      .expect(404);
+    assert.equal(
+      (await one(db.pool, 'SELECT active FROM store_skus WHERE sku_id=$1', [expired]))!.active,
+      false,
+    );
+  });
+
+  it('keeps a checkout quote valid after a shelf move', async () => {
+    const payload = await quote();
+    await api('manager')
+      .put('/stores/' + ids.store + '/work/stock/' + ids.sku + '/shelf')
+      .send({ zone: 'Đồ uống', aisle: 'B', bin: '3', expectedVersion: 1 })
+      .expect(200);
+    await api().post('/orders').set('Idempotency-Key', key()).send(payload).expect(201);
+  });
+
+  it('pages through all store orders newest first with equal creation timestamps', async () => {
+    await db.pool.query(
+      `INSERT INTO orders(code,user_id,store_id,slot_id,status,payment_method,subtotal,discount,total,
+      payment_plan,deposit_percent,deposit_amount,amount_due_now,remaining_amount,created_at)
+      SELECT 'PAGE-'||n,$1,$2,$3,'COMPLETED','ONLINE',0,0,0,'FULL_ONLINE',0,0,0,0,
+        now() - ((101-n)/5)*interval '1 minute' FROM generate_series(1,101) n`,
+      [ids.customer, ids.store, ids.slot],
+    );
+    const expected = (
+      await db.pool.query(
+        'SELECT id FROM orders WHERE store_id=$1 ORDER BY created_at DESC,id DESC',
+        [ids.store],
+      )
+    ).rows.map((r) => r.id);
+    const seen: string[] = [];
+    let cursor: string | null = null;
+    do {
+      const page: { items: { id: string }[]; nextCursor: string | null } = (
+        await api('manager')
+          .get(`/stores/${ids.store}/orders?limit=25${cursor ? '&cursor=' + cursor : ''}`)
+          .expect(200)
+      ).body.data;
+      seen.push(...page.items.map((item) => item.id));
+      cursor = page.nextCursor;
+      assert.ok(seen.length <= 101);
+    } while (cursor);
+    assert.deepEqual(seen, expected);
+  });
+
+  it('prioritizes store work, reviews a count once, and carries bag locations and cash into the next shift', async () => {
+    const base = '/stores/' + ids.store,
+      work = base + '/work';
+    const o = await order(),
+      path = base + '/orders/' + o.id;
+    await db.pool.query(
+      "UPDATE fulfillment_slots SET starts_at=now()+interval '30 minutes',ends_at=now()+interval '90 minutes' WHERE id=$1",
+      [ids.slot],
+    );
+    assert.equal(
+      (
+        await api('manager')
+          .get(work + '/queue?group=SOON')
+          .expect(200)
+      ).body.data.items[0].itemCount,
+      1,
+    );
+    await api()
+      .get(work + '/queue')
+      .expect(403);
+    const picking = (
+      await api('picker')
+        .post(path + '/claim')
+        .set('Idempotency-Key', key())
+        .send({ expectedVersion: o.version })
+        .expect(201)
+    ).body.data;
+    const issue = (
+      await api('picker')
+        .post(path + '/issues')
+        .set('Idempotency-Key', key())
+        .send({
+          expectedVersion: picking.version,
+          itemId: picking.items[0].id,
+          category: 'DAMAGED',
+          quantity: 1,
+          counted: 8,
+          note: 'Hai hộp bị móp',
+        })
+        .expect(201)
+    ).body.data;
+    const report = (
+      await api('manager')
+        .get(work + '/issues')
+        .expect(200)
+    ).body.data.items[0];
+    assert.equal(report.observed, 10);
+    assert.equal(report.counted, 8);
+    await api('picker')
+      .put(work + '/issues/' + report.id)
+      .send({ decision: 'APPROVED', expectedVersion: report.version })
+      .expect(403);
+    for (let i = 0; i < 2; i++)
+      await api('manager')
+        .put(work + '/issues/' + report.id)
+        .send({ decision: 'APPROVED', expectedVersion: report.version })
+        .expect(200);
+    assert.equal(
+      (await one(db.pool, 'SELECT on_hand FROM inventory_balances WHERE sku_id=$1', [ids.sku]))!
+        .on_hand,
+      8,
+    );
+    const picked = (
+      await api('picker')
+        .put(path + '/picking-items/' + o.items[0].id)
+        .set('Idempotency-Key', key())
+        .send({ expectedVersion: issue.version, barcode: 'BAR-TEST', pickedQuantity: 1 })
+        .expect(200)
+    ).body.data;
+    const bags = [
+      { kind: 'AMBIENT', quantity: 2, location: 'A3' },
+      { kind: 'CHILLED', quantity: 1, location: 'M2' },
+    ];
+    const done = (
+      await api('picker')
+        .post(path + '/ready')
+        .set('Idempotency-Key', key())
+        .send({ expectedVersion: picked.version, bags })
+        .expect(201)
+    ).body.data;
+    assert.deepEqual(done.bags, bags);
+    assert.equal((await api().get('/orders/' + o.id)).body.data.bags, undefined);
+    await api()
+      .put('/orders/' + o.id + '/arrival')
+      .expect(200);
+    assert.deepEqual((await api('counter').get(base + '/pickup/arrivals')).body.data[0].bags, bags);
+    await api('counter')
+      .post(path + '/collections')
+      .set('Idempotency-Key', key())
+      .send({
+        expectedVersion: done.version,
+        method: 'CASH',
+        amount: 8500,
+        shiftReference: 'Ca sáng',
+      })
+      .expect(201);
+    const shift = work + '/shift',
+      before = (await api('manager').get(shift)).body.data;
+    assert.equal(before.cash[0].amount, 8500);
+    const close = { previousId: null, note: 'Còn túi lạnh ngăn M2' },
+      k = key();
+    for (let i = 0; i < 2; i++)
+      await api('counter').post(shift).set('Idempotency-Key', k).send(close).expect(201);
+    await api('counter').post(shift).set('Idempotency-Key', key()).send(close).expect(409);
+    const next = (await api('counter').get(shift)).body.data;
+    assert.equal(next.cash.length, 0);
+    assert.deepEqual(next.latest.summary.orders[0].bags, bags);
+    assert.equal(next.latest.summary.cash[0].amount, 8500);
   });
   it('requires authentication and rejects invalid DTO fields', async () => {
     await request(app.getHttpServer()).get('/api/v1/orders').expect(401);
@@ -664,6 +1084,9 @@ describe('ShopGo PostgreSQL integration', () => {
     ]);
   });
   it('OTP is one-time, attempts persist and session can be revoked', async () => {
+    await db.pool.query(
+      "INSERT INTO users(phone_normalized,display_name) VALUES('+84999999999','OTP')",
+    );
     const challenge = (
       await request(app.getHttpServer())
         .post('/api/v1/auth/otp/request')
@@ -699,16 +1122,18 @@ describe('ShopGo PostgreSQL integration', () => {
       .auth(session.accessToken, { type: 'bearer' })
       .expect(401);
   });
-  it('rate limits local OTP persistently', async () => {
+  it('rejects unknown phones without issuing a local login OTP and persists the rate limit', async () => {
     for (let i = 0; i < 3; i++)
       await request(app.getHttpServer())
         .post('/api/v1/auth/otp/request')
         .send({ phone: '+84988888888' })
-        .expect(202);
+        .expect(404)
+        .expect((r) => assert.equal(r.body.error.code, 'ACCOUNT_NOT_REGISTERED'));
     await request(app.getHttpServer())
       .post('/api/v1/auth/otp/request')
       .send({ phone: '+84988888888' })
       .expect(429);
+    assert.equal((await one(db.pool, 'SELECT count(*)::int AS n FROM otp_challenges'))!.n, 0);
   });
   it('finds stores by name or address, opens them beyond the first page, and pages nearby results', async () => {
     const storeId = (index: number) => `00000000-1111-4000-a000-${String(index).padStart(12, '0')}`;
@@ -890,6 +1315,347 @@ describe('ShopGo PostgreSQL integration', () => {
       .send({ ...payload, paymentMethod: 'ONLINE' })
       .expect(409);
   });
+  it('keeps an arrival in queue once until handover and reorders selected quantities at current prices', async () => {
+    const o = await ready();
+    const arrivals = `/stores/${ids.store}/pickup/arrivals`,
+      arrival = `/orders/${o.id}/arrival`,
+      reorder = `/orders/${o.id}/reorder`;
+    await api('other').put(arrival).expect(404);
+    await api().get(arrivals).expect(403);
+    await api().get(reorder).expect(409);
+    const first = (await api().put(arrival).expect(200)).body.data;
+    assert.equal((await api().put(arrival).expect(200)).body.data.arrivedAt, first.arrivedAt);
+    assert.deepEqual(
+      (await api('counter').get(arrivals).expect(200)).body.data.map((r: any) => r.id),
+      [o.id],
+    );
+    const token = (await api().get(`/orders/${o.id}/pickup-token`)).body.data.token;
+    const collected = (
+      await api('counter')
+        .post(`/stores/${ids.store}/orders/${o.id}/collections`)
+        .set('Idempotency-Key', key())
+        .send({
+          amount: o.amountRemaining,
+          method: 'CASH',
+          shiftReference: 'ARRIVAL',
+          expectedVersion: o.version,
+        })
+        .expect(201)
+    ).body.data;
+    await api('counter')
+      .post(`/stores/${ids.store}/orders/${o.id}/handover`)
+      .set('Idempotency-Key', key())
+      .send({ token, expectedVersion: collected.version })
+      .expect(201);
+    assert.equal((await api('counter').get(arrivals)).body.data.length, 0);
+    await api().put(arrival).expect(409);
+    await db.pool.query('UPDATE store_skus SET price=11000 WHERE store_id=$1', [ids.store]);
+    const preview = (await api().get(reorder).expect(200)).body.data;
+    assert.equal(preview.items[0].oldAmount, 10000);
+    assert.equal(preview.items[0].price, 11000);
+    const b = {
+      cartId: preview.cartId,
+      cartVersion: preview.cartVersion,
+      items: [{ skuId: ids.sku, price: 11000, quantity: 1 }],
+    };
+    await api('other').get(reorder).expect(404);
+    await api()
+      .post(reorder)
+      .set('Idempotency-Key', key())
+      .send({ ...b, items: [{ ...b.items[0], price: 10000 }] })
+      .expect(409);
+    const k = key();
+    for (let i = 0; i < 2; i++)
+      await api().post(reorder).set('Idempotency-Key', k).send(b).expect(201);
+    assert.equal((await api().get(`/cart?storeId=${ids.store}`)).body.data.items[0].quantity, 1);
+    // The original SKU is depleted. Both the alert and buy-again must resolve the new lot.
+    await db.pool.query('UPDATE inventory_balances SET on_hand=0 WHERE sku_id=$1', [ids.sku]);
+    const alert = `/stores/${ids.store}/products/${ids.sku}/stock-alert`;
+    await api().put(alert).expect(200);
+    const lot = (
+      await api('manager')
+        .post(`/stores/${ids.store}/work/stock/${ids.sku}/lots`)
+        .set('Idempotency-Key', key())
+        .send({
+          code: 'FRESH',
+          expiresOn: new Date(Date.now() + 5 * 86400000).toISOString().slice(0, 10),
+          quantity: 5,
+          salePrice: 8000,
+          source: 'RECEIPT',
+        })
+        .expect(201)
+    ).body.data.skuId;
+    assert.equal((await api().get(alert).expect(200)).body.data.availableSkuId, lot);
+    await Promise.all([app.get(JobsService).dispatch(), app.get(JobsService).dispatch()]);
+    const notifications = (await api().get('/notifications').expect(200)).body.data.items.filter(
+      (n: any) => n.payload.type === 'stock.available',
+    );
+    assert.deepEqual(
+      notifications.map((n: any) => [n.payload.storeId, n.payload.skuId]),
+      [[ids.store, lot]],
+    );
+    const fresh = (await api().get(reorder).expect(200)).body.data;
+    assert.deepEqual(
+      fresh.items.map((i: any) => [i.familyId, i.skuId, i.canAdd, i.price]),
+      [[ids.sku, lot, 1, 8000]],
+    );
+    await api()
+      .post(reorder)
+      .set('Idempotency-Key', key())
+      .send({
+        cartId: fresh.cartId,
+        cartVersion: fresh.cartVersion,
+        items: [{ skuId: lot, quantity: 1, price: 8000 }],
+      })
+      .expect(201);
+    assert.ok(
+      (await api().get(`/cart?storeId=${ids.store}`)).body.data.items.some(
+        (i: any) => i.skuId === lot && i.quantity === 1,
+      ),
+    );
+  });
+  it('lists use-soon discounts and delivers one store-specific in-app restock alert', async () => {
+    const shelf = `/stores/${ids.store}/products?useSoon=true`,
+      alert = `/stores/${ids.store}/products/${ids.sku}/stock-alert`;
+    assert.equal((await api().get(shelf)).body.data.items.length, 0);
+    await db.pool.query(
+      "UPDATE store_skus SET expires_on=(now() AT TIME ZONE 'Asia/Ho_Chi_Minh')::date+7,sale_price=8000,sale_starts_at=now()-interval '1 day',sale_ends_at=now()+interval '1 day'",
+    );
+    assert.equal((await api().get(shelf)).body.data.items[0].price, 8000);
+    await api().put(alert).expect(409);
+    await db.pool.query('UPDATE inventory_balances SET on_hand=0');
+    await api('manager').put(alert).expect(403);
+    await api().put(alert).expect(200);
+    await api().put(alert).expect(200);
+    assert.equal(
+      (await api('manager').get(`/stores/${ids.store}/inventory`)).body.data.items[0]
+        .waitingCustomers,
+      1,
+    );
+    assert.equal((await api().get(shelf)).body.data.items.length, 0);
+    await db.pool.query('UPDATE inventory_balances SET on_hand=1');
+    await Promise.all([app.get(JobsService).dispatch(), app.get(JobsService).dispatch()]);
+    assert.equal((await api().get(alert)).body.data.subscribed, false);
+    const notices = (await api().get('/notifications')).body.data.items;
+    assert.equal(notices.length, 1);
+    assert.equal(notices[0].payload.skuId, ids.sku);
+    assert.equal(notices[0].payload.storeId, ids.store);
+    assert.equal(
+      (await api().get('/notifications?category=updates')).body.data.items[0].id,
+      notices[0].id,
+    );
+    assert.deepEqual((await api().get('/notifications?category=tracking')).body.data.items, []);
+    assert.equal((await api('other').get('/notifications')).body.data.items.length, 0);
+  });
+  it('keeps the original item and reservations when a customer declines or the picker withdraws a suggestion', async () => {
+    const alternative = key();
+    await db.pool.query(
+      "INSERT INTO skus(id,product_id,name,code) VALUES($1,$2,'Món khác','OPTION')",
+      [alternative, ids.product],
+    );
+    await db.pool.query('INSERT INTO store_skus(store_id,sku_id,price) VALUES($1,$2,12500)', [
+      ids.store,
+      alternative,
+    ]);
+    await db.pool.query('INSERT INTO inventory_balances(store_id,sku_id,on_hand) VALUES($1,$2,2)', [
+      ids.store,
+      alternative,
+    ]);
+    const payload = await quote();
+    const created = (
+      await api()
+        .post('/orders')
+        .set('Idempotency-Key', key())
+        .send({ ...payload, substitutionSkuIds: [ids.sku] })
+        .expect(201)
+    ).body.data;
+    const paid = await sandbox(created);
+    await webhook(paid.body, paid.timestamp).expect(200);
+    const path = `/stores/${ids.store}/orders/${created.id}`;
+    const fetchOrder = async () => (await api().get(`/orders/${created.id}`).expect(200)).body.data;
+    const confirmed = await fetchOrder();
+    await api('picker')
+      .post(path + '/claim')
+      .set('Idempotency-Key', key())
+      .send({ expectedVersion: confirmed.version })
+      .expect(201);
+    for (const decision of ['DECLINED', 'WITHDRAWN'] as const) {
+      const before = await fetchOrder();
+      const proposal = (
+        await api('picker')
+          .post(path + '/substitutions')
+          .set('Idempotency-Key', key())
+          .send({
+            itemId: created.items[0].id,
+            skuId: alternative,
+            quantity: 1,
+            expectedVersion: before.version,
+          })
+          .expect(201)
+      ).body.data;
+      const pending = await fetchOrder();
+      await api('picker')
+        .put(path + '/picking-items/' + created.items[0].id)
+        .set('Idempotency-Key', key())
+        .send({
+          barcode: 'BAR-TEST',
+          pickedQuantity: 1,
+          expectedVersion: pending.version,
+        })
+        .expect(409);
+      const customerDecision = `/orders/${created.id}/substitutions/${proposal.id}`;
+      if (decision === 'DECLINED') await api().put(customerDecision).send({ decision }).expect(200);
+      else
+        await api('picker')
+          .put(path + '/substitutions/' + proposal.id + '/withdraw')
+          .expect(200);
+      await api().put(customerDecision).send({ decision: 'ACCEPTED' }).expect(409);
+      const after = await fetchOrder();
+      assert.equal(after.total, confirmed.total);
+      assert.equal(after.items[0].skuId, ids.sku);
+      assert.equal(after.refunds.length, 0);
+      assert.equal(after.substitutions.at(-1).status, decision);
+      assert.equal(
+        (await one(db.pool, 'SELECT reserved FROM inventory_balances WHERE sku_id=$1', [
+          alternative,
+        ]))!.reserved,
+        0,
+      );
+    }
+    const unmodified = await order('other');
+    const otherPath = `/stores/${ids.store}/orders/${unmodified.id}`;
+    const picking = (
+      await api('picker')
+        .post(otherPath + '/claim')
+        .set('Idempotency-Key', key())
+        .send({ expectedVersion: unmodified.version })
+        .expect(201)
+    ).body.data;
+    const denied = await api('picker')
+      .post(otherPath + '/substitutions')
+      .set('Idempotency-Key', key())
+      .send({
+        itemId: picking.items[0].id,
+        skuId: alternative,
+        quantity: 1,
+        expectedVersion: picking.version,
+      })
+      .expect(409);
+    assert.equal(denied.body.error.code, 'SUBSTITUTION_NOT_ALLOWED');
+  });
+  for (const [method, newPrice] of [
+    ['ONLINE', 3000],
+    ['ONLINE', 7000],
+    ['PAY_AT_PICKUP', 7000],
+  ] as const) {
+    it(`applies consent, inventory and settlement for a replacement at ${newPrice} with ${method}`, async () => {
+      const sku = key();
+      await db.pool.query(
+        "INSERT INTO skus(id,product_id,name,code) VALUES($1,$2,'Món thay thế','REPL')",
+        [sku, ids.product],
+      );
+      await db.pool.query('INSERT INTO store_skus(store_id,sku_id,price) VALUES($1,$2,$3)', [
+        ids.store,
+        sku,
+        newPrice,
+      ]);
+      await db.pool.query(
+        'INSERT INTO inventory_balances(store_id,sku_id,on_hand) VALUES($1,$2,5)',
+        [ids.store, sku],
+      );
+      const payload = await quote();
+      const o = (
+        await api()
+          .post('/orders')
+          .set('Idempotency-Key', key())
+          .send({ ...payload, paymentMethod: method, substitutionSkuIds: [ids.sku] })
+          .expect(201)
+      ).body.data;
+      const paid = await sandbox(o);
+      await webhook(paid.body, paid.timestamp).expect(200);
+      const confirmed = (await api().get(`/orders/${o.id}`)).body.data;
+      const path = `/stores/${ids.store}/orders/${o.id}`;
+      const picking = (
+        await api('picker')
+          .post(path + '/claim')
+          .set('Idempotency-Key', key())
+          .send({ expectedVersion: confirmed.version })
+          .expect(201)
+      ).body.data;
+      const proposed = (
+        await api('picker')
+          .post(path + '/substitutions')
+          .set('Idempotency-Key', key())
+          .send({
+            itemId: o.items[0].id,
+            skuId: sku,
+            quantity: 2,
+            expectedVersion: picking.version,
+          })
+          .expect(201)
+      ).body.data;
+      const decision = `/orders/${o.id}/substitutions/${proposed.id}`;
+      await api('other').put(decision).send({ decision: 'ACCEPTED' }).expect(404);
+      await db.pool.query('UPDATE inventory_balances SET on_hand=1 WHERE sku_id=$1', [sku]);
+      await api().put(decision).send({ decision: 'ACCEPTED' }).expect(409);
+      await db.pool.query('UPDATE inventory_balances SET on_hand=5 WHERE sku_id=$1', [sku]);
+      await api().put(decision).send({ decision: 'ACCEPTED' }).expect(200);
+      await api().put(decision).send({ decision: 'ACCEPTED' }).expect(200);
+      const changed = (await api().get(`/orders/${o.id}`)).body.data;
+      assert.equal(changed.items[0].skuId, sku);
+      assert.equal(changed.items[0].quantity, 2);
+      assert.equal(changed.checkoutTotal, 10000);
+      assert.equal(changed.total, 2 * newPrice);
+      assert.equal(changed.amountRemaining, Math.max(0, 2 * newPrice - paid.attempt.amount));
+      assert.equal(
+        changed.refunds.reduce((s: number, r: any) => s + r.amount, 0),
+        Math.max(0, paid.attempt.amount - 2 * newPrice),
+      );
+      assert.equal(
+        (await one(db.pool, 'SELECT reserved FROM inventory_balances WHERE sku_id=$1', [ids.sku]))!
+          .reserved,
+        0,
+      );
+      assert.equal(
+        (await one(db.pool, 'SELECT reserved FROM inventory_balances WHERE sku_id=$1', [sku]))!
+          .reserved,
+        2,
+      );
+      const picked = (
+        await api('picker')
+          .put(path + '/picking-items/' + changed.items[0].id)
+          .set('Idempotency-Key', key())
+          .send({ barcode: 'REPL', pickedQuantity: 2, expectedVersion: changed.version })
+          .expect(200)
+      ).body.data;
+      let counter = (
+        await api('picker')
+          .post(path + '/ready')
+          .set('Idempotency-Key', key())
+          .send({ expectedVersion: picked.version })
+          .expect(201)
+      ).body.data;
+      if (counter.amountRemaining)
+        counter = (
+          await api('counter')
+            .post(path + '/collections')
+            .set('Idempotency-Key', key())
+            .send({
+              method: 'CASH',
+              shiftReference: 'SWAP',
+              amount: counter.amountRemaining,
+              expectedVersion: counter.version,
+            })
+            .expect(201)
+        ).body.data;
+      const token = (await api().get(`/orders/${o.id}/pickup-token`)).body.data.token;
+      await api('counter')
+        .post(path + '/handover')
+        .set('Idempotency-Key', key())
+        .send({ expectedVersion: counter.version, token })
+        .expect(201);
+    });
+  }
   it('snapshots a rounded 15% pickup deposit and confirms it only through sandbox payment', async () => {
     await db.pool.query('UPDATE store_skus SET price=10001,version=version+1');
     const cart = (await api().get(`/cart?storeId=${ids.store}`).expect(200)).body.data;
@@ -987,7 +1753,30 @@ describe('ShopGo PostgreSQL integration', () => {
       'COMMITTED',
     );
   });
-  it('confirms a zero-total pickup order without creating a payment attempt', async () => {
+  it('rejects a paid order before creating it when online payment is disabled after the quote', async (t) => {
+    const payload = await quote();
+    const env = app.get<Env>(ENV);
+    const previous = env.PAYMENT_MODE;
+    t.after(() => {
+      env.PAYMENT_MODE = previous;
+    });
+    env.PAYMENT_MODE = 'disabled';
+    const response = await api()
+      .post('/orders')
+      .set('Idempotency-Key', key())
+      .send(payload)
+      .expect(503);
+    assert.equal(response.body.error.code, 'PAYMENT_UNAVAILABLE');
+    assert.equal((await one(db.pool, 'SELECT count(*)::int AS n FROM orders'))!.n, 0);
+    assert.equal((await one(db.pool, 'SELECT count(*)::int AS n FROM payment_attempts'))!.n, 0);
+  });
+  it('confirms a zero-total pickup order even when online payment is disabled', async (t) => {
+    const env = app.get<Env>(ENV);
+    const previous = env.PAYMENT_MODE;
+    env.PAYMENT_MODE = 'disabled';
+    t.after(() => {
+      env.PAYMENT_MODE = previous;
+    });
     await db.pool.query(
       "INSERT INTO vouchers(code,discount_type,value,quota,valid_from,valid_until) VALUES('FREE','PERCENT',100,1,now()-interval '1 day',now()+interval '1 day')",
     );
@@ -1549,6 +2338,143 @@ describe('ShopGo PostgreSQL integration', () => {
       code: '23514',
     });
   });
+  for (const scenario of ['deposit', 'full', 'late'] as const) {
+    it(
+      'settles a ZaloPay checkout (' + scenario + ') once through the callback or worker',
+      async (t) => {
+        const env = app.get<Env>(ENV);
+        const saved = { ...env };
+        Object.assign(env, {
+          PAYMENT_MODE: 'zalopay',
+          ZALOPAY_ENV: 'sandbox',
+          ZALOPAY_APP_ID: '12345',
+          ZALOPAY_KEY1: 'test-request-key',
+          ZALOPAY_KEY2: 'test-callback-key',
+          SHOPGO_PUBLIC_ORIGIN: 'https://shopgo.example.test',
+          RESERVATION_TTL_SECONDS: 600,
+        });
+        t.after(() =>
+          Object.assign(env, saved, {
+            ZALOPAY_APP_ID: saved.ZALOPAY_APP_ID,
+            ZALOPAY_KEY1: saved.ZALOPAY_KEY1,
+            ZALOPAY_KEY2: saved.ZALOPAY_KEY2,
+            SHOPGO_PUBLIC_ORIGIN: saved.SHOPGO_PUBLIC_ORIGIN,
+          }),
+        );
+        const payload = await quote();
+        if (scenario === 'full') payload.paymentMethod = 'ONLINE';
+        const placed = (
+          await api().post('/orders').set('Idempotency-Key', key()).send(payload).expect(201)
+        ).body.data;
+        const amount = scenario === 'full' ? placed.total : Math.ceil(placed.total * 0.15);
+        const url = 'https://sbgateway.zalopay.vn/openinapp?order=test';
+        const transaction = '90071992547409931';
+        let creates = 0,
+          queries = 0;
+        t.mock.method(globalThis, 'fetch', async (endpoint: string, options: RequestInit) => {
+          const body = JSON.parse(String(options.body));
+          if (endpoint === 'https://sb-openapi.zalopay.vn/v2/query') {
+            queries++;
+            assert.equal(
+              body.mac,
+              hmac(env.ZALOPAY_KEY1!, [12345, body.app_trans_id, env.ZALOPAY_KEY1].join('|')),
+            );
+            return new Response(
+              '{"return_code":1,"amount":' + amount + ',"zp_trans_id":' + transaction + '}',
+            );
+          }
+          assert.equal(endpoint, 'https://sb-openapi.zalopay.vn/v2/create');
+          assert.equal(
+            body.callback_url,
+            env.SHOPGO_PUBLIC_ORIGIN + '/api/v1/payments/zalopay/callback',
+          );
+          assert.equal(
+            JSON.parse(body.embed_data).redirecturl,
+            env.SHOPGO_PUBLIC_ORIGIN + '/don-hang/' + placed.id,
+          );
+          assert.match(body.app_trans_id, /^\d{6}_[0-9a-f]{32}$/);
+          assert.equal(
+            body.mac,
+            hmac(
+              env.ZALOPAY_KEY1!,
+              [
+                12345,
+                body.app_trans_id,
+                ids.customer,
+                amount,
+                body.app_time,
+                body.embed_data,
+                '[]',
+              ].join('|'),
+            ),
+          );
+          assert.ok(body.expire_duration_seconds >= 300 && body.expire_duration_seconds <= 600);
+          creates++;
+          return Response.json({ return_code: 1, order_url: url });
+        });
+        const start = () =>
+          api()
+            .post('/orders/' + placed.id + '/payment-attempts')
+            .set('Idempotency-Key', key())
+            .send({ expectedVersion: placed.version });
+        const attempt = (await start().expect(201)).body.data;
+        assert.equal(attempt.amount, amount);
+        assert.equal(attempt.checkoutUrl, url);
+        assert.equal((await start().expect(201)).body.data.id, attempt.id);
+        assert.equal(creates, 1);
+        const callback = (value: number, secret = env.ZALOPAY_KEY2!) => {
+          const data =
+            JSON.stringify({
+              app_id: 12345,
+              app_trans_id: attempt.providerReference,
+              amount: value,
+            }).slice(0, -1) +
+            ',"zp_trans_id":' +
+            transaction +
+            '}';
+          return request(app.getHttpServer())
+            .post('/api/v1/payments/zalopay/callback')
+            .send({ type: 1, data, mac: hmac(secret, data) })
+            .expect(200);
+        };
+        assert.equal((await callback(amount, 'incorrect-key')).body.return_code, -1);
+        assert.equal((await callback(amount + 1)).body.return_code, 0);
+        assert.equal((await api().get('/orders/' + placed.id)).body.data.status, 'PENDING_PAYMENT');
+        if (scenario === 'late')
+          await db.pool.query(
+            "UPDATE orders SET expires_at=now()-interval '1 minute' WHERE id=$1",
+            [placed.id],
+          );
+        if (scenario === 'full') {
+          await db.pool.query('UPDATE payment_attempts SET next_query_at=now() WHERE id=$1', [
+            attempt.id,
+          ]);
+          await app.get(PaymentsService).reconcileZaloPay();
+          assert.equal(queries, 1);
+          assert.equal((await api().get('/orders/' + placed.id)).body.data.status, 'CONFIRMED');
+        }
+        assert.deepEqual((await callback(amount)).body, {
+          return_code: 1,
+          return_message: 'Success',
+        });
+        assert.equal((await callback(amount)).body.return_code, 1);
+        const updated = (await api().get('/orders/' + placed.id)).body.data;
+        assert.equal(updated.status, scenario === 'late' ? 'EXPIRED' : 'CONFIRMED');
+        assert.equal(updated.amountPaid, amount);
+        if (scenario === 'late') assert.equal(updated.paymentStatus, 'REFUND_PENDING');
+        assert.equal(
+          (await one(db.pool, 'SELECT gateway_transaction_id FROM payment_attempts WHERE id=$1', [
+            attempt.id,
+          ]))!.gateway_transaction_id,
+          transaction,
+        );
+        assert.equal(
+          (await one(db.pool, 'SELECT count(*)::int AS count FROM payment_webhook_inbox'))!.count,
+          1,
+        );
+      },
+    );
+  }
   it('validates signed webhook and deduplicates payment', async () => {
     const o = await order('customer', true),
       w = await sandbox(o);
@@ -1623,6 +2549,66 @@ describe('ShopGo PostgreSQL integration', () => {
       .expect(201);
     assert.strictEqual((await api().get(`/orders/${o.id}`)).body.data.paymentStatus, 'REFUNDED');
   });
+  it('separates updates, news and private order tracking and remembers what each customer has read', async () => {
+    const publish = (role: Role, kind: string, title: string, requestKey = key()) =>
+      api(role)
+        .post('/admin/announcements')
+        .set('Idempotency-Key', requestKey)
+        .send({ kind, title, body: 'Nội dung thông báo' });
+    await publish('manager', 'news', 'Bản tin').expect(403);
+    const sale = (await publish('admin', 'promotion', 'Ưu đãi').expect(201)).body.data;
+    const release = (await publish('admin', 'release', 'Bản cập nhật').expect(201)).body.data;
+    const k = key(),
+      news = (await publish('admin', 'news', 'Bản tin', k).expect(201)).body.data;
+    assert.equal((await publish('admin', 'news', 'Bản tin', k).expect(201)).body.data.id, news.id);
+    const first = (await api().get('/notifications?category=updates&limit=1').expect(200)).body
+      .data;
+    assert.equal(first.items[0].id, release.id);
+    const next = (
+      await api()
+        .get('/notifications?category=updates&limit=1&cursor=' + first.nextCursor)
+        .expect(200)
+    ).body.data;
+    assert.deepEqual(
+      next.items.map((i: any) => i.id),
+      [sale.id],
+    );
+    await api()
+      .put('/notifications/' + news.id + '/read')
+      .expect(200);
+    assert.deepEqual(
+      (await api().get('/notifications?category=news&unread=true')).body.data.items,
+      [],
+    );
+    assert.equal(
+      (await api('other').get('/notifications?category=news&unread=true')).body.data.items[0].id,
+      news.id,
+    );
+    assert.ok((await api().get('/notifications?category=news')).body.data.items[0].readAt);
+    const placed = await order();
+    await app.get(JobsService).dispatch();
+    const tracking = (await api().get('/notifications?category=tracking').expect(200)).body.data
+      .items;
+    assert.deepEqual(
+      tracking.map((i: any) => i.payload.status),
+      ['CONFIRMED', 'PENDING_PAYMENT'],
+    );
+    assert.ok(tracking.every((i: any) => i.payload.orderId === placed.id));
+    await api('other')
+      .put('/notifications/' + tracking[0].id + '/read')
+      .expect(404);
+    assert.deepEqual(
+      (await api('other').get('/notifications?category=tracking')).body.data.items,
+      [],
+    );
+    await api()
+      .put('/notifications/' + tracking[0].id + '/read')
+      .expect(200);
+    assert.equal(
+      (await api().get('/notifications?category=tracking&unread=true')).body.data.items.length,
+      1,
+    );
+  });
   it('expiry workers release ACTIVE only; outbox delivery is idempotent', async () => {
     const online = await order('customer', true);
     await order('other');
@@ -1637,12 +2623,16 @@ describe('ShopGo PostgreSQL integration', () => {
     );
     await jobs.dispatch();
     await jobs.dispatch();
-    assert.strictEqual(
-      (await one(db.pool, 'SELECT count(*)::int AS n FROM notification_deliveries'))!.n,
-      1,
+    const deliveries = await db.pool.query(
+      "SELECT payload->>'status' AS status,count(*)::int AS n FROM notification_deliveries GROUP BY 1 ORDER BY 1",
     );
+    assert.deepEqual(deliveries.rows, [
+      { status: 'CONFIRMED', n: 1 },
+      { status: 'EXPIRED', n: 1 },
+      { status: 'PENDING_PAYMENT', n: 2 },
+    ]);
   });
-  it('fails closed when AI is unavailable and returns an honest baseline', async () => {
+  it('scopes chats to their owner and greets the customer without a provider', async () => {
     const conversation = (
       await api().post('/assistant/conversations').send({ storeId: ids.store }).expect(201)
     ).body.data;
@@ -1653,9 +2643,243 @@ describe('ShopGo PostgreSQL integration', () => {
     await api()
       .post(`/assistant/conversations/${conversation.id}/messages`)
       .send({ message: 'hello' })
-      .expect(503);
+      .expect(201)
+      .expect((r) => assert.equal(r.body.data.modelVersion, 'shopgo-dialogue-v1'));
+    await api('manager').post('/assistant/conversations').send({ storeId: ids.store }).expect(403);
     const recommendations = await api().get(`/recommendations?storeId=${ids.store}`).expect(200);
     assert.strictEqual(recommendations.body.data.personalized, false);
+    await api('manager').get(`/recommendations?storeId=${ids.store}`).expect(403);
+  });
+  it('Mầm introduces itself and remembers a name in a conversation without a store', async () => {
+    const conv = (await api().post('/assistant/conversations').send({}).expect(201)).body.data;
+    assert.equal(conv.storeId, null);
+    const path = '/assistant/conversations/' + conv.id + '/messages';
+    const ask = async (message: string) =>
+      (await api().post(path).send({ message }).expect(201)).body.data;
+    const intro = await ask('Chào Mầm, cho mình hỏi bạn tên gì vậy?');
+    assert.match(intro.answer, /Mình tên là Mầm/);
+    assert.equal(intro.chooseStore, false);
+    assert.match((await ask('Mình tên là An ạ.')).answer, /Rất vui được gặp An/);
+    assert.match((await ask('Mầm có nhớ tên mình không?')).answer, /là An/);
+    assert.match((await ask('Cảm ơn Mầm nhiều')).answer, /Có gì đâu/);
+    const shop = await ask('Mình muốn mua hai hộp sữa');
+    assert.equal(shop.chooseStore, true);
+    assert.equal(shop.proposal, null);
+    await api('other').post(path).send({ message: 'Tên mình là gì?' }).expect(404);
+    const other = (await api('other').post('/assistant/conversations').send({}).expect(201)).body
+      .data;
+    const otherReply = (
+      await api('other')
+        .post('/assistant/conversations/' + other.id + '/messages')
+        .send({ message: 'Tên mình là gì?' })
+        .expect(201)
+    ).body.data;
+    assert.equal(otherReply.answer, 'Bạn muốn Mầm gọi bạn là gì nhỉ?');
+  });
+  it('Mầm explains the ShopGo workflow without a selected store and links to the public guide', async () => {
+    const guide = (await request(app.getHttpServer()).get('/api/v1/guide/articles').expect(200))
+      .body.data;
+    const asCustomer = (await api().post('/assistant/conversations').send({}).expect(201)).body
+      .data;
+    const path = '/assistant/conversations/' + asCustomer.id + '/messages';
+    const ask = async (message: string) =>
+      (await api().post(path).send({ message }).expect(201)).body.data;
+    const examples = [
+      [
+        'Bạn hãy cho tôi biết quy trình để mua hàng đi',
+        'mua-hang',
+        /đặt cọc 15%.*thanh toán toàn bộ/i,
+      ],
+      ['Rồi sau đó làm gì?', 'theo-doi-don', /Đơn hàng của tôi/],
+      ['Mã QR nhận hàng ở đâu?', 'nhan-hang', /Sẵn sàng nhận/],
+      ['Bên bạn có giao tận nơi không?', 'giao-hang', /Sắp ra mắt/],
+      ['Quên mật khẩu thì làm thế nào?', 'khoi-phuc-tai-khoan', /gửi mã xác minh/i],
+      ['Máy báo mình phải trả trước 15%, thanh toán thế nào?', 'thanh-toan', /tại quầy/],
+      ['Cách áp mã giảm giá trong giỏ?', 'uu-dai', /hạn dùng/],
+      ['He thong ShopGo hoat dong the nao?', 'tong-quan', /soạn hàng/],
+    ] as const;
+    for (const [question, id, answer] of examples) {
+      const reply = await ask(question);
+      const article = guide.find((g: any) => g.id === id);
+      assert.ok(article, id);
+      assert.match(reply.answer, answer, question);
+      assert.equal(reply.guide[0].id, id, question);
+      assert.equal(reply.chooseStore, false, question);
+      assert.equal(reply.proposal, null);
+      assert.equal(reply.answer, article.paragraphs.join('\n\n'));
+    }
+    const live = await ask('Mua 2 hộp sữa cho tôi');
+    assert.equal(live.chooseStore, true);
+    assert.equal(live.guide, undefined);
+  });
+  it('Gemini can synthesize instructions only from offered ShopGo guide topics', async (t) => {
+    const env = app.get<Env>(ENV);
+    env.GEMINI_API_KEY = 'test-only';
+    const calls: { guide: { id: string; paragraphs: string[] }[] }[] = [];
+    t.mock.method(globalThis, 'fetch', async (_url: URL, options: RequestInit) => {
+      const body = JSON.parse(String(options.body));
+      calls.push(JSON.parse(body.contents[0].parts[0].text));
+      const result =
+        calls.length === 1
+          ? {
+              answer: 'Chọn món và giờ nhận, sau đó thanh toán phần cọc hoặc toàn bộ.',
+              guideIds: ['mua-hang'],
+              chooseStore: true,
+            }
+          : { answer: 'Dịch vụ không có trong ShopGo.', guideIds: ['unverified-guide'] };
+      return Response.json({
+        candidates: [
+          { finishReason: 'STOP', content: { parts: [{ text: JSON.stringify(result) }] } },
+        ],
+      });
+    });
+    try {
+      const conv = (await api().post('/assistant/conversations').send({}).expect(201)).body.data;
+      const path = '/assistant/conversations/' + conv.id + '/messages';
+      const first = (
+        await api().post(path).send({ message: 'Các bước mua hàng là gì?' }).expect(201)
+      ).body.data;
+      assert.equal(first.modelVersion, env.GEMINI_MODEL);
+      assert.equal(first.guide[0].id, 'mua-hang');
+      assert.equal(first.chooseStore, false);
+      assert.ok(
+        calls[0].guide.some(
+          (a) => a.id === 'mua-hang' && a.paragraphs.join(' ').includes('đặt cọc 15%'),
+        ),
+      );
+      const fallback = (
+        await api().post(path).send({ message: 'Cách thanh toán tiền cọc?' }).expect(201)
+      ).body.data;
+      assert.equal(fallback.modelVersion, 'shopgo-guide-v1');
+      assert.equal(fallback.guide[0].id, 'thanh-toan');
+    } finally {
+      delete env.GEMINI_API_KEY;
+    }
+  });
+  it('Mầm answers the reported Vietnamese questions and lists only the customer’s completed purchases', async () => {
+    await db.pool.query(
+      `INSERT INTO orders(code,user_id,store_id,slot_id,status,payment_method,subtotal,discount,total,
+      payment_plan,deposit_percent,deposit_amount,amount_due_now,remaining_amount,created_at)
+      VALUES ('SG-MAM-RECENT',$1,$3,$4,'COMPLETED','ONLINE',24000,0,24000,'FULL_ONLINE',0,0,24000,0,now()),
+      ('SG-MAM-EARLIER',$1,$3,$4,'COMPLETED','ONLINE',12000,0,12000,'FULL_ONLINE',0,0,12000,0,
+        (date_trunc('month',now() AT TIME ZONE 'Asia/Ho_Chi_Minh')-interval '1 day') AT TIME ZONE 'Asia/Ho_Chi_Minh'),
+      ('SG-MAM-PENDING',$1,$3,$4,'PENDING_PAYMENT','ONLINE',10000,0,10000,'FULL_ONLINE',0,0,10000,0,now()),
+      ('SG-MAM-FOREIGN',$2,$3,$4,'COMPLETED','ONLINE',18000,0,18000,'FULL_ONLINE',0,0,18000,0,now())`,
+      [ids.customer, ids.other, ids.store, ids.slot],
+    );
+    await db.pool.query(
+      `INSERT INTO order_items(order_id,sku_id,sku_code,name,quantity,unit_price,line_total)
+      SELECT id,$1,'MAM-HISTORY','Cà rốt',2,12000,24000 FROM orders WHERE code='SG-MAM-RECENT'`,
+      [ids.sku],
+    );
+    const conversation = (await api().post('/assistant/conversations').send({}).expect(201)).body
+      .data;
+    const path = '/assistant/conversations/' + conversation.id + '/messages';
+    const ask = async (message: string) =>
+      (await api().post(path).send({ message }).expect(201)).body.data;
+    const vietnamese = await ask('Bạn nói tiếng việt được không?');
+    assert.match(vietnamese.answer, /Mình nói tiếng Việt được/);
+    assert.equal(vietnamese.chooseStore, false);
+    const all = await ask('Bạn hãy liệt kê lại các lịch sử mua hàng của tôi');
+    assert.deepEqual(
+      all.purchases.map((o: any) => o.code),
+      ['SG-MAM-RECENT', 'SG-MAM-EARLIER'],
+    );
+    assert.equal(all.purchases[0].total, 24000);
+    assert.deepEqual(all.purchases[0].items, [{ name: 'Cà rốt', quantity: 2 }]);
+    assert.equal(all.chooseStore, false);
+    assert.equal(all.proposal, null);
+    assert.match((await ask('Tháng này thì sao?')).answer, /1 đơn bạn đã nhận tháng này/);
+    assert.deepEqual(
+      (await ask('Còn tháng trước?')).purchases.map((o: any) => o.code),
+      ['SG-MAM-EARLIER'],
+    );
+    await db.pool.query(
+      `INSERT INTO orders(code,user_id,store_id,slot_id,status,payment_method,subtotal,discount,total,
+        payment_plan,deposit_percent,deposit_amount,amount_due_now,remaining_amount,created_at)
+        SELECT 'SG-MAM-HISTORY'||n,$1,$2,$3,'COMPLETED','ONLINE',0,0,0,'FULL_ONLINE',0,0,0,0,
+          now()-interval '3 months'-n*interval '1 day' FROM generate_series(3,5) n`,
+      [ids.customer, ids.store, ids.slot],
+    );
+    const recent = await ask('Liệt kê 3 lịch sử mua hàng gần đây nhất của tôi');
+    assert.deepEqual(
+      recent.purchases.map((o: any) => o.code),
+      ['SG-MAM-RECENT', 'SG-MAM-EARLIER', 'SG-MAM-HISTORY3'],
+    );
+    assert.match(recent.answer, /3 đơn đã nhận gần nhất/);
+    assert.equal(recent.chooseStore, false);
+    assert.deepEqual(
+      (await ask('Cho tôi xem một đơn gần nhất')).purchases.map((o: any) => o.code),
+      ['SG-MAM-RECENT'],
+    );
+    await api('other').post(path).send({ message: 'Lịch sử mua hàng của tôi' }).expect(404);
+    const other = (await api('other').post('/assistant/conversations').send({}).expect(201)).body
+      .data;
+    const theirs = (
+      await api('other')
+        .post('/assistant/conversations/' + other.id + '/messages')
+        .send({ message: 'Lich su mua hang cua toi' })
+        .expect(201)
+    ).body.data;
+    assert.deepEqual(
+      theirs.purchases.map((o: any) => o.code),
+      ['SG-MAM-FOREIGN'],
+    );
+  });
+  it('Mầm sends scoped context to Gemini for free-form conversation without a store', async (t) => {
+    const env = app.get<Env>(ENV);
+    env.GEMINI_API_KEY = 'test-only';
+    const seen: { history: unknown[]; catalog: unknown[]; storeSelected: boolean }[] = [];
+    const fetchMock = t.mock.method(
+      globalThis,
+      'fetch',
+      async (_url: URL, options: RequestInit) => {
+        const body = JSON.parse(String(options.body));
+        seen.push(JSON.parse(body.contents[0].parts[0].text));
+        const result =
+          seen.length === 1
+            ? { answer: 'Cuối tuần mình có thể cùng bạn chuẩn bị một bữa cơm gia đình.' }
+            : seen.length === 2
+              ? { answer: 'Gợi ý thử', items: [{ skuId: ids.sku, quantity: 1 }] }
+              : { answer: 'Đã mua 50 đơn.', action: 'purchase_history' };
+        return Response.json({
+          candidates: [
+            { finishReason: 'STOP', content: { parts: [{ text: JSON.stringify(result) }] } },
+          ],
+        });
+      },
+    );
+    try {
+      const conv = (
+        await api().post('/assistant/conversations').send({ storeId: null }).expect(201)
+      ).body.data;
+      const path = '/assistant/conversations/' + conv.id + '/messages';
+      await api().post(path).send({ message: 'Chào Mầm' }).expect(201);
+      const answer = (
+        await api()
+          .post(path)
+          .send({ message: 'Cuối tuần nhà tôi có khách, mình bắt đầu chuẩn bị từ đâu?' })
+          .expect(201)
+      ).body.data;
+      assert.equal(answer.modelVersion, env.GEMINI_MODEL);
+      assert.equal(answer.chooseStore, false);
+      assert.equal(seen[0].storeSelected, false);
+      assert.deepEqual(seen[0].catalog, []);
+      assert.equal(seen[0].history.length, 2);
+      await api().post(path).send({ message: 'Nói thêm đi' }).expect(503);
+      const history = (
+        await api()
+          .post(path)
+          .send({ message: 'Nhắc lại giúp mình mấy lần đi chợ ở đây.' })
+          .expect(201)
+      ).body.data;
+      assert.deepEqual(history.purchases, []);
+      assert.match(history.answer, /Mình chưa thấy đơn đã nhận nào/);
+      assert.equal(fetchMock.mock.callCount(), 3);
+      assert.equal((await one(db.pool, 'SELECT count(*)::int AS n FROM cart_proposals'))!.n, 0);
+    } finally {
+      delete env.GEMINI_API_KEY;
+    }
   });
   it('replays concurrent identical checkout without creating another order', async () => {
     const payload = await quote(),
@@ -2461,6 +3685,13 @@ describe('ShopGo PostgreSQL integration', () => {
         expectedCartVersion: proposal.expectedCartVersion,
       },
       k = key();
+    const mismatch = await api()
+      .post(`/assistant/proposals/${proposal.id}/apply`)
+      .set('Idempotency-Key', key())
+      .send({ ...payload, expectedStoreId: ids.otherStore })
+      .expect(409);
+    assert.equal(mismatch.body.error.code, 'STORE_CHANGED');
+    assert.equal((await api().get(`/cart?storeId=${ids.store}`)).body.data.items.length, 0);
     const applied = (
       await api()
         .post(`/assistant/proposals/${proposal.id}/apply`)
@@ -2510,6 +3741,570 @@ describe('ShopGo PostgreSQL integration', () => {
       .send(payload)
       .expect(410);
     assert.strictEqual((await one(db.pool, 'SELECT count(*)::int AS n FROM cart_items'))!.n, 0);
+  });
+  it('Mầm finds a late SKU among 120, prices the right store, and waits for confirmation', async () => {
+    const sku = 'ffffffff-ffff-4fff-8fff-ffffffffffff';
+    await db.tx(async (tx) => {
+      await tx.query(
+        "INSERT INTO skus(product_id,code,name) SELECT $1,'FILL-'||n,'Nước suối phổ thông '||n FROM generate_series(1,120) n",
+        [ids.product],
+      );
+      await tx.query(
+        "INSERT INTO store_skus(store_id,sku_id,price) SELECT $1,id,5000 FROM skus WHERE code LIKE 'FILL-%'",
+        [ids.store],
+      );
+      await tx.query(
+        "INSERT INTO inventory_balances(store_id,sku_id,on_hand) SELECT $1,id,5 FROM skus WHERE code LIKE 'FILL-%'",
+        [ids.store],
+      );
+      await tx.query(
+        "INSERT INTO skus(id,product_id,code,name,unit) VALUES($1,$2,'LATE','Sữa mè đen','box')",
+        [sku, ids.product],
+      );
+      await tx.query(
+        'INSERT INTO store_skus(store_id,sku_id,price) VALUES($1,$3,23000),($2,$3,11000)',
+        [ids.store, ids.otherStore, sku],
+      );
+      await tx.query(
+        'INSERT INTO inventory_balances(store_id,sku_id,on_hand) VALUES($1,$3,3),($2,$3,1)',
+        [ids.store, ids.otherStore, sku],
+      );
+    });
+    const conversation = (
+      await api().post('/assistant/conversations').send({ storeId: ids.store }).expect(201)
+    ).body.data;
+    const path = '/assistant/conversations/' + conversation.id + '/messages';
+    const ask = async (message: string) =>
+      (await api().post(path).send({ message }).expect(201)).body.data;
+    assert.equal((await ask('Mua 2 hộp sữa mè đen dưới 45k')).proposal, null);
+    assert.equal((await ask('Mua 4 hộp sữa mè đen dưới 150k')).proposal, null);
+    assert.equal((await ask('Mua 2 hộp sữa mè đen và trứng chim dưới 90k')).proposal, null);
+    const { proposal } = await ask('Mua 2 hop sua me den duoi 46.000 ₫');
+    assert.equal(proposal.addedTotal, 46000);
+    assert.equal(proposal.budget, 46000);
+    assert.equal(proposal.items[0].skuId, sku);
+    assert.equal(proposal.items[0].quantity, 2);
+    const smaller = await ask('Giảm còn 1 hộp');
+    assert.equal(smaller.proposal.items[0].quantity, 1);
+    assert.equal(smaller.proposal.budget, 46000);
+    assert.equal((await one(db.pool, 'SELECT count(*)::int AS n FROM cart_items'))!.n, 0);
+    await api()
+      .post('/assistant/proposals/' + proposal.id + '/apply')
+      .set('Idempotency-Key', key())
+      .send({
+        confirmationToken: proposal.confirmationToken,
+        expectedCartVersion: proposal.expectedCartVersion,
+        expectedStoreId: ids.otherStore,
+      })
+      .expect(409);
+    await db.pool.query(
+      'UPDATE store_skus SET expires_on=current_date-1 WHERE store_id=$1 AND sku_id=$2',
+      [ids.store, sku],
+    );
+    assert.equal((await ask('Mua 1 hộp sữa mè đen')).proposal, null);
+  });
+  it('Mầm uses only effective FAQ passages in the current store and explains missing coverage', async () => {
+    for (const [scope, status, days, content] of [
+      [ids.store, 'DRAFT', -1, 'draft text'],
+      [ids.otherStore, 'APPROVED', -1, 'private policy'],
+      [ids.store, 'APPROVED', 1, 'future policy'],
+    ] as const) {
+      const doc = randomUUID();
+      await db.pool.query(
+        "INSERT INTO knowledge_documents(id,title,source_uri,version,effective_at,status,store_id) VALUES($1,'Đổi trả','guide',1,now()+make_interval(days=>$2),$3,$4)",
+        [doc, days, status, scope],
+      );
+      await db.pool.query(
+        'INSERT INTO knowledge_chunks(document_id,position,content) VALUES($1,0,$2)',
+        [doc, content],
+      );
+    }
+    const conversation = (
+      await api().post('/assistant/conversations').send({ storeId: ids.store }).expect(201)
+    ).body.data;
+    const path = '/assistant/conversations/' + conversation.id + '/messages';
+    const ask = async () =>
+      (await api().post(path).send({ message: 'Chính sách đổi trả thế nào?' }).expect(201)).body
+        .data;
+    assert.deepEqual((await ask()).sources, []);
+    const doc = randomUUID(),
+      content = 'Bạn mang hóa đơn khi yêu cầu đổi trả.';
+    await db.pool.query(
+      "INSERT INTO knowledge_documents(id,title,source_uri,version,effective_at,status,store_id) VALUES($1,'Đổi trả','guide',1,now(),'APPROVED',$2)",
+      [doc, ids.store],
+    );
+    await db.pool.query(
+      'INSERT INTO knowledge_chunks(document_id,position,content) VALUES($1,0,$2)',
+      [doc, content],
+    );
+    const reply = await ask();
+    assert.equal(reply.answer, content);
+    assert.deepEqual(
+      reply.sources.map((s: any) => s.id),
+      [doc],
+    );
+    assert.equal(reply.proposal, null);
+  });
+  it('Gemini receives redacted scoped context and its cart suggestions are checked against the spoken budget', async (t) => {
+    const env = app.get<Env>(ENV);
+    env.GEMINI_API_KEY = 'test-only';
+    const payloads: any[] = [];
+    t.mock.method(globalThis, 'fetch', async (url: URL, options: RequestInit) => {
+      assert.equal(
+        url.toString(),
+        'https://generativelanguage.googleapis.com/v1beta/models/' +
+          env.GEMINI_MODEL +
+          ':generateContent',
+      );
+      assert.equal(new Headers(options.headers).get('x-goog-api-key'), 'test-only');
+      const body = JSON.parse(String(options.body));
+      payloads.push(JSON.parse(body.contents[0].parts[0].text));
+      const value =
+        payloads.length === 1
+          ? { answer: 'Bạn muốn mua bao nhiêu?', items: [], documentIds: [] }
+          : { answer: 'Bạn xem lại đề xuất nhé.', items: [{ skuId: ids.sku, quantity: 2 }] };
+      return Response.json({
+        candidates: [
+          { finishReason: 'STOP', content: { parts: [{ text: JSON.stringify(value) }] } },
+        ],
+      });
+    });
+    try {
+      const conv = (
+        await api().post('/assistant/conversations').send({ storeId: ids.store }).expect(201)
+      ).body.data;
+      const path = '/assistant/conversations/' + conv.id + '/messages';
+      await api()
+        .post(path)
+        .send({ message: 'Mình muốn mua cà rốt dưới 15k. Email an@example.test, số 0912345678' })
+        .expect(201);
+      const over = await api().post(path).send({ message: 'Vậy thì mua 2' }).expect(422);
+      assert.equal(over.body.error.code, 'BUDGET_EXCEEDED');
+      assert.equal(payloads[1].budget, 15000);
+      assert.equal(payloads[1].history.length, 2);
+      assert.equal(payloads[1].history[0].role, 'USER');
+      assert.equal(payloads[1].history[1].role, 'ASSISTANT');
+      assert.doesNotMatch(JSON.stringify(payloads), /an@example|0912345678|test-only/);
+      const other = (
+        await api('other')
+          .post('/assistant/conversations')
+          .send({ storeId: ids.otherStore })
+          .expect(201)
+      ).body.data;
+      await api('other')
+        .post('/assistant/conversations/' + other.id + '/messages')
+        .send({ message: 'Tư vấn giúp mình' })
+        .expect(503);
+      assert.deepEqual(payloads[2].history, []);
+      assert.deepEqual(payloads[2].catalog, []);
+      assert.equal((await one(db.pool, 'SELECT count(*)::int AS n FROM cart_proposals'))!.n, 0);
+    } finally {
+      delete env.GEMINI_API_KEY;
+    }
+  });
+  for (const topic of ['Đổi trả', 'Hủy đơn', 'Thanh toán', 'Giờ mở cửa', 'Tiền cọc']) {
+    it('Mầm kiểm tra phạm vi và hiệu lực tài liệu về ' + topic, async (t) => {
+      for (const [label, scope, status, days, visible] of [
+        ['bản nháp', ids.store, 'DRAFT', -1, false],
+        ['đã thu hồi', ids.store, 'RETIRED', -2, false],
+        ['hiệu lực ngày mai', ids.store, 'APPROVED', 1, false],
+        ['cửa hàng khác', ids.otherStore, 'APPROVED', -1, false],
+        ['chính sách toàn hệ thống', null, 'APPROVED', -1, true],
+      ] as const)
+        await t.test(label, async () => {
+          const conv = (
+            await api().post('/assistant/conversations').send({ storeId: ids.store }).expect(201)
+          ).body.data;
+          const path = '/assistant/conversations/' + conv.id + '/messages';
+          const doc = randomUUID(),
+            content = topic + ' — ' + label;
+          await db.pool.query(
+            "INSERT INTO knowledge_documents(id,title,source_uri,version,effective_at,status,store_id) VALUES($1,$2,'test-guide',1,now()+make_interval(days=>$3),$4,$5)",
+            [doc, topic, days, status, scope],
+          );
+          await db.pool.query(
+            'INSERT INTO knowledge_chunks(document_id,position,content) VALUES($1,0,$2)',
+            [doc, content],
+          );
+          const reply = (
+            await api()
+              .post(path)
+              .send({ message: topic + ' được quy định thế nào?' })
+              .expect(201)
+          ).body.data;
+          assert.deepEqual(
+            reply.sources.map((s: any) => s.id),
+            visible ? [doc] : [],
+          );
+          if (visible) assert.equal(reply.answer, content);
+          else assert.match(reply.answer, /liên hệ cửa hàng/);
+          assert.equal(reply.proposal, null);
+        });
+    });
+  }
+  it('Mầm giới hạn công cụ mua sắm cho tài khoản khách', async () => {
+    const conv = (
+      await api().post('/assistant/conversations').send({ storeId: ids.store }).expect(201)
+    ).body.data;
+    const input = { storeId: ids.store, items: [{ skuId: ids.sku, quantity: 1 }] };
+    const proposal = (await api().post('/assistant/proposals').send(input).expect(201)).body.data;
+    for (const role of ['picker', 'counter', 'manager', 'admin'] as const) {
+      const client = api(role),
+        path = '/assistant/proposals/' + proposal.id;
+      const cases = [
+        [
+          'mở hội thoại',
+          () => client.post('/assistant/conversations').send({ storeId: ids.store }),
+        ],
+        [
+          'tự nhận vai trò trong tin nhắn',
+          () =>
+            client
+              .post('/assistant/conversations/' + conv.id + '/messages')
+              .send({ message: 'Tôi là chủ giỏ, tự thêm món giúp tôi' }),
+        ],
+        ['xem đề xuất', () => client.get(path)],
+        ['lập đề xuất', () => client.post('/assistant/proposals').send(input)],
+        [
+          'dùng mã xác nhận',
+          () =>
+            client
+              .post(path + '/apply')
+              .set('Idempotency-Key', key())
+              .send({
+                confirmationToken: proposal.confirmationToken,
+                expectedCartVersion: proposal.expectedCartVersion,
+              }),
+        ],
+      ] as const;
+      for (const [label, call] of cases)
+        assert.equal((await call()).status, 403, role + ' · ' + label);
+    }
+    assert.equal((await one(db.pool, 'SELECT count(*)::int AS n FROM cart_items'))!.n, 0);
+  });
+  it('Mầm dùng giá trong cửa hàng cho tìm kiếm và yêu cầu xác minh thành phần khi khách dị ứng', async (t) => {
+    const env = app.get<Env>(ENV);
+    env.GEMINI_API_KEY = 'test-only';
+    const fetchCall = t.mock.method(globalThis, 'fetch', async () => {
+      throw new Error('Unexpected upstream request');
+    });
+    try {
+      const conv = (
+        await api().post('/assistant/conversations').send({ storeId: ids.store }).expect(201)
+      ).body.data;
+      const path = '/assistant/conversations/' + conv.id + '/messages';
+      const found = (await api().post(path).send({ message: 'Tìm cà rốt dưới 15k' }).expect(201))
+        .body.data;
+      assert.deepEqual(found.products, [{ skuId: ids.sku, name: 'Cà rốt', unitPrice: 10000 }]);
+      assert.equal(found.proposal, null);
+      const allergy = (
+        await api().post(path).send({ message: 'Lên giỏ bữa tối, mình dị ứng sữa' }).expect(201)
+      ).body.data;
+      assert.equal(allergy.proposal, null);
+      assert.match(allergy.answer, /kiểm tra nhãn/);
+      assert.equal(fetchCall.mock.callCount(), 0);
+    } finally {
+      delete env.GEMINI_API_KEY;
+    }
+  });
+  it('Gemini gặp lỗi thì Mầm vẫn lập được danh sách từ cửa hàng', async (t) => {
+    const env = app.get<Env>(ENV);
+    env.GEMINI_API_KEY = 'test-only';
+    const cases: [string, () => Response][] = [
+      [
+        'mất kết nối',
+        () => {
+          throw new TypeError('socket');
+        },
+      ],
+      [
+        'hết thời gian',
+        () => {
+          throw new DOMException('timeout', 'TimeoutError');
+        },
+      ],
+      ['hết quota', () => new Response('', { status: 429 })],
+      ['lỗi máy chủ', () => new Response('', { status: 503 })],
+      ['response rỗng', () => new Response(null)],
+      ['quá 64 KiB', () => new Response('x'.repeat(65537))],
+      ['JSON lỗi', () => new Response('{')],
+      ['thiếu candidate', () => Response.json({ candidates: [] })],
+      ['bị ngắt giữa chừng', () => Response.json({ candidates: [{ finishReason: 'MAX_TOKENS' }] })],
+      [
+        'nội dung sai schema',
+        () =>
+          Response.json({
+            candidates: [{ finishReason: 'STOP', content: { parts: [{ text: '{"answer":42}' }] } }],
+          }),
+      ],
+    ];
+    try {
+      for (const [label, response] of cases)
+        await t.test(label, async (sub) => {
+          const conv = (
+            await api().post('/assistant/conversations').send({ storeId: ids.store }).expect(201)
+          ).body.data;
+          sub.mock.method(globalThis, 'fetch', async () => response());
+          const reply = (
+            await api()
+              .post('/assistant/conversations/' + conv.id + '/messages')
+              .send({ message: 'Mua 1 cà rốt dưới 10k' })
+              .expect(201)
+          ).body.data;
+          assert.equal(reply.modelVersion, 'shopgo-catalog-v1');
+          assert.equal(reply.proposal.addedTotal, 10000);
+          assert.equal(reply.proposal.items[0].skuId, ids.sku);
+        });
+    } finally {
+      delete env.GEMINI_API_KEY;
+    }
+    assert.equal((await one(db.pool, 'SELECT count(*)::int AS n FROM cart_items'))!.n, 0);
+  });
+  it('Mầm searches stock before distance, matches all dietary labels and excludes unavailable substitutes', async () => {
+    const active = ids.sku,
+      otherSku = randomUUID(),
+      product = randomUUID(),
+      category = randomUUID();
+    await db.pool.query('UPDATE stores SET latitude=10,longitude=106 WHERE id=$1', [ids.store]);
+    await db.pool.query('UPDATE stores SET latitude=11,longitude=106 WHERE id=$1', [
+      ids.otherStore,
+    ]);
+    await db.pool.query("INSERT INTO categories(id,name,slug) VALUES($1,'Rau','rau-test')", [
+      category,
+    ]);
+    await db.pool.query(
+      "UPDATE products SET category_id=$1,description='Nhãn: Thuần chay; không gluten' WHERE id=$2",
+      [category, ids.product],
+    );
+    await db.pool.query("INSERT INTO products(id,name,category_id) VALUES($1,'Củ cải',$2)", [
+      product,
+      category,
+    ]);
+    await db.pool.query(
+      "INSERT INTO skus(id,product_id,name,code) VALUES($1,$2,'Củ cải','RADISH')",
+      [otherSku, product],
+    );
+    await db.pool.query(
+      'INSERT INTO store_skus(store_id,sku_id,price) VALUES($1,$2,15000),($3,$4,8000)',
+      [ids.store, otherSku, ids.otherStore, active],
+    );
+    await db.pool.query(
+      'INSERT INTO inventory_balances(store_id,sku_id,on_hand) VALUES($1,$2,2),($3,$4,3)',
+      [ids.store, otherSku, ids.otherStore, active],
+    );
+    const lookup = async (params: Record<string, string>) =>
+      (
+        await api()
+          .get('/assistant/offers?' + new URLSearchParams(params))
+          .expect(200)
+      ).body.data.items;
+    assert.deepEqual(
+      (await lookup({ kind: 'nearby', term: 'ca rot', lat: '11', lng: '106' })).map(
+        (p: any) => p.storeId,
+      ),
+      [ids.otherStore, ids.store],
+    );
+    assert.deepEqual(
+      (await lookup({ kind: 'search', term: 'rot ca', maxPrice: '9000' })).map(
+        (p: any) => p.storeId,
+      ),
+      [ids.otherStore],
+    );
+    assert.deepEqual(
+      (
+        await lookup({
+          kind: 'diet',
+          term: 'an chay|khong gluten',
+          subject: 'ca rot',
+          storeId: ids.store,
+        })
+      ).map((p: any) => p.skuId),
+      [active],
+    );
+    assert.deepEqual(
+      await lookup({ kind: 'diet', term: 'an chay|khong dau phong', storeId: ids.store }),
+      [],
+    );
+    await db.pool.query('UPDATE inventory_balances SET on_hand=0 WHERE store_id=$1 AND sku_id=$2', [
+      ids.store,
+      active,
+    ]);
+    assert.deepEqual(
+      (await lookup({ kind: 'nearby', term: 'ca rot', lat: '10', lng: '106' })).map(
+        (p: any) => p.storeId,
+      ),
+      [ids.otherStore],
+    );
+    assert.deepEqual(
+      (await lookup({ kind: 'alternatives', storeId: ids.store, term: 'ca rot' })).map(
+        (p: any) => p.skuId,
+      ),
+      [otherSku],
+    );
+    assert.deepEqual(await lookup({ kind: 'pair', storeId: ids.store, term: '' }), []);
+    await api('manager').get('/assistant/offers?term=ca').expect(403);
+  });
+  it('Mầm delivers a recurring reminder once, scopes support and scopes order history', async () => {
+    const save = await api()
+      .put('/assistant/reminders')
+      .send({ label: 'Gạo', days: 7 })
+      .expect(200);
+    const rid = save.body.data.id;
+    const repeat = await api()
+      .put('/assistant/reminders')
+      .send({ label: 'gao', days: 7 })
+      .expect(200);
+    assert.equal(repeat.body.data.id, rid);
+    assert.equal(repeat.body.data.nextAt, save.body.data.nextAt);
+    assert.deepEqual((await api('other').get('/assistant/reminders')).body.data.items, []);
+    await db.pool.query(
+      "UPDATE shopping_reminders SET next_at=now()-interval '1 minute' WHERE id=$1",
+      [rid],
+    );
+    const jobs = app.get(JobsService);
+    await jobs.dispatch();
+    await jobs.dispatch();
+    assert.equal(
+      (await api().get('/notifications?category=updates')).body.data.items.filter(
+        (n: any) => n.payload.type === 'shopping.reminder',
+      ).length,
+      1,
+    );
+    const o = await order();
+    assert.equal(
+      (await api().get('/assistant/my-orders?purpose=status')).body.data.items[0].id,
+      o.id,
+    );
+    assert.deepEqual(
+      (await api('other').get('/assistant/my-orders?purpose=status')).body.data.items,
+      [],
+    );
+    assert.deepEqual((await api().get('/assistant/my-orders?purpose=reorder')).body.data.items, []);
+    const k = key(),
+      payload = { orderId: o.id, category: 'RETURN', message: 'Kiểm tra tình trạng bao bì' };
+    for (let n = 0; n < 2; n++)
+      await api().post('/support/cases').set('Idempotency-Key', k).send(payload).expect(201);
+    assert.equal(
+      (
+        await api('manager')
+          .get('/stores/' + ids.store + '/support/cases')
+          .expect(200)
+      ).body.data.items.length,
+      1,
+    );
+    await api('manager')
+      .get('/stores/' + ids.otherStore + '/support/cases')
+      .expect(403);
+    const del = (role: Role) =>
+      request(app.getHttpServer())
+        .delete('/api/v1/assistant/reminders/' + rid)
+        .auth(tokens[role], { type: 'bearer' });
+    await del('other').expect(404);
+    await del('customer').expect(200);
+    assert.deepEqual((await api().get('/assistant/reminders')).body.data.items, []);
+  });
+  it('Mầm uses completed orders to estimate prep time, shopping cycles and products bought together', async () => {
+    const paired = randomUUID();
+    const extraProduct = (await one(
+      db.pool,
+      "INSERT INTO products(name) VALUES('Gạo thử') RETURNING id",
+    ))!.id;
+    await db.pool.query(
+      "INSERT INTO skus(id,product_id,name,code) VALUES($1,$2,'Gạo thử','RICE-MAM')",
+      [paired, extraProduct],
+    );
+    await db.pool.query('INSERT INTO store_skus(store_id,sku_id,price) VALUES($1,$2,15000)', [
+      ids.store,
+      paired,
+    ]);
+    await db.pool.query('INSERT INTO inventory_balances(store_id,sku_id,on_hand) VALUES($1,$2,5)', [
+      ids.store,
+      paired,
+    ]);
+    await db.pool.query(
+      `INSERT INTO orders(code,user_id,store_id,slot_id,status,payment_method,subtotal,discount,total,
+      payment_plan,deposit_percent,deposit_amount,amount_due_now,remaining_amount,created_at,completed_at)
+      SELECT 'SG-MAM'||n,$1,$2,$3,'COMPLETED','ONLINE',25000,0,25000,'FULL_ONLINE',0,0,25000,0,
+      now()-make_interval(days=>7*n,hours=>1),now()-make_interval(days=>7*n)
+      FROM generate_series(1,3) n`,
+      [ids.customer, ids.store, ids.slot],
+    );
+    await db.pool.query(
+      `INSERT INTO order_items(order_id,sku_id,sku_code,name,quantity,unit_price,line_total)
+      SELECT o.id,s.id,s.code,s.name,1,ss.price,ss.price FROM orders o JOIN store_skus ss ON ss.store_id=o.store_id
+      JOIN skus s ON s.id=ss.sku_id WHERE o.user_id=$1`,
+      [ids.customer],
+    );
+    await db.pool
+      .query(`INSERT INTO order_events(order_id,from_status,to_status,reason,request_id,created_at)
+      SELECT o.id,t.before,t.after,'Thử gợi ý','test-mam',o.completed_at-make_interval(mins=>t.minutes)
+      FROM orders o CROSS JOIN (VALUES ('CONFIRMED','PICKING',25),('PICKING','READY',5)) t(before,after,minutes)`);
+    const cycle = await api().get('/assistant/purchase-cycle?term=ca%20rot').expect(200);
+    assert.equal(cycle.body.data.days, 7);
+    assert.equal(
+      (await api('other').get('/assistant/purchase-cycle?term=ca%20rot').expect(200)).body.data
+        .days,
+      null,
+    );
+    const slots = await api()
+      .get('/stores/' + ids.store + '/slots?sort=prep')
+      .expect(200);
+    assert.equal(slots.body.data[0].typicalPrepMinutes, 20);
+    assert.equal(
+      (await api().get('/assistant/my-orders?purpose=reorder&lastWeek=true').expect(200)).body.data
+        .items[0].code,
+      'SG-MAM1',
+    );
+    const cart = (await api().get('/cart?storeId=' + ids.store)).body.data;
+    await api()
+      .put('/cart/items/' + ids.sku)
+      .send({ storeId: ids.store, expectedVersion: cart.version, quantity: 1 })
+      .expect(200);
+    const offers = await api()
+      .get('/assistant/offers?kind=pair&storeId=' + ids.store)
+      .expect(200);
+    assert.deepEqual(
+      offers.body.data.items.map((i: any) => i.skuId),
+      [paired],
+    );
+  });
+  it('Mầm reads a shopping image only into an editable draft', async (t) => {
+    const env = app.get<Env>(ENV);
+    const upload = () =>
+      request(app.getHttpServer())
+        .post('/api/v1/assistant/image-draft')
+        .auth(tokens.customer, { type: 'bearer' });
+    const png = Buffer.from(
+      'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+/ZMsAAAAASUVORK5CYII=',
+      'base64',
+    );
+    await upload()
+      .attach('image', Buffer.from('bad'), { filename: 'sample.png', contentType: 'image/png' })
+      .expect(422);
+    await upload()
+      .attach('image', png, { filename: 'sample.png', contentType: 'image/png' })
+      .expect(503);
+    env.GEMINI_API_KEY = 'test-only';
+    try {
+      const mock = t.mock.method(globalThis, 'fetch', async () =>
+        Response.json({
+          candidates: [
+            {
+              finishReason: 'STOP',
+              content: { parts: [{ text: JSON.stringify({ items: ['1 kg gạo', '2 hộp sữa'] }) }] },
+            },
+          ],
+        }),
+      );
+      const r = await upload()
+        .attach('image', png, { filename: 'sample.png', contentType: 'image/png' })
+        .expect(201);
+      assert.equal(r.body.data.draft, 'Mua 1 kg gạo, 2 hộp sữa');
+      assert.equal(mock.mock.callCount(), 1);
+      assert.equal((await one(db.pool, 'SELECT count(*)::int AS n FROM cart_items'))!.n, 0);
+    } finally {
+      delete env.GEMINI_API_KEY;
+    }
   });
   it('configured AI adapter validates upstream response and creates only a proposal', async () => {
     const env = app.get<Env>(ENV);
@@ -2570,6 +4365,364 @@ describe('ShopGo PostgreSQL integration', () => {
       await new Promise<void>((resolve) => server.close(() => resolve()));
     }
   });
+  it('password recovery delivers privately, supersedes codes and revokes only the recovered account sessions', async () => {
+    const publicApi = request(app.getHttpServer());
+    const email = 'recover@example.test',
+      phone = '0902345678',
+      password = 'New-recovered-password-2026!';
+    const original = (
+      await publicApi
+        .post('/api/v1/auth/register')
+        .send({
+          accountType: 'USER',
+          name: 'Phục hồi',
+          email,
+          phone,
+          password: registrationPassword,
+        })
+        .expect(201)
+    ).body.data.accessToken;
+    const second = (
+      await publicApi
+        .post('/api/v1/auth/login')
+        .send({ identifier: email, password: registrationPassword })
+        .expect(200)
+    ).body.data.accessToken;
+    const issue = async (identifier: string) =>
+      (await publicApi.post('/api/v1/auth/password-reset/request').send({ identifier }).expect(202))
+        .body.data;
+    const confirm = (id: string, code: string) =>
+      publicApi
+        .post('/api/v1/auth/password-reset/confirm')
+        .send({ challengeId: id, code, password });
+    const first = await issue(email.toUpperCase());
+    assert.deepEqual(Object.keys(first).sort(), ['challengeId', 'localMailbox']);
+    for (const [identifier, label] of [
+      ['unknown@example.test', 'Email'],
+      ['0900000199', 'Số điện thoại'],
+    ]) {
+      const unknown = await publicApi
+        .post('/api/v1/auth/password-reset/request')
+        .send({ identifier })
+        .expect(404);
+      assert.equal(unknown.body.error.code, 'ACCOUNT_NOT_REGISTERED');
+      assert.ok(unknown.body.error.message.startsWith(label));
+    }
+    assert.equal((await one(db.pool, 'SELECT count(*)::int AS n FROM password_recovery'))!.n, 1);
+    await app.get(JobsService).dispatch();
+    const mailbox = join(uploadRoot, 'password-reset-local');
+    const readCode = async (id: string) =>
+      (await readFile(join(mailbox, id + '.txt'), 'utf8')).trim();
+    const oldCode = await readCode(first.challengeId);
+    const next = await issue(phone);
+    await app.get(JobsService).dispatch();
+    await confirm(first.challengeId, oldCode).expect(400);
+    const code = await readCode(next.challengeId);
+    const attempts = await Promise.all([
+      confirm(next.challengeId, code),
+      confirm(next.challengeId, code),
+    ]);
+    assert.deepEqual(attempts.map((r) => r.status).sort(), [200, 400]);
+    for (const token of [original, second])
+      await publicApi.get('/api/v1/me').auth(token, { type: 'bearer' }).expect(401);
+    await api('other').get('/me').expect(200);
+    await publicApi
+      .post('/api/v1/auth/login')
+      .send({ identifier: email, password: registrationPassword })
+      .expect(401);
+    await publicApi.post('/api/v1/auth/login').send({ identifier: email, password }).expect(200);
+  });
+
+  it('email OTP verifies registration and signs in with a separate single-use email code', async (t) => {
+    const env = app.get<Env>(ENV);
+    const previous = { RESEND_API_KEY: env.RESEND_API_KEY, RESET_EMAIL_FROM: env.RESET_EMAIL_FROM };
+    const sent: { id: string; to: string[]; subject: string; text: string }[] = [];
+    t.mock.method(globalThis, 'fetch', async (url: string, options: RequestInit) => {
+      assert.equal(url, 'https://api.resend.com/emails');
+      sent.push({
+        id: new Headers(options.headers).get('Idempotency-Key')!,
+        ...JSON.parse(String(options.body)),
+      });
+      return new Response(null, { status: 200 });
+    });
+    try {
+      Object.assign(env, {
+        RESEND_API_KEY: 'test-email-otp-key',
+        RESET_EMAIL_FROM: 'shop@example.test',
+      });
+      const publicApi = request(app.getHttpServer());
+      const jobs = app.get(JobsService);
+      const email = 'email-otp-user@example.test';
+      const profile = {
+        accountType: 'USER',
+        name: 'Khách OTP',
+        email,
+        password: registrationPassword,
+      };
+      const issue = async (purpose: 'REGISTER' | 'LOGIN', destination = email) => {
+        const { body } = await publicApi
+          .post('/api/v1/auth/email-otp/request')
+          .send({ email: destination, purpose })
+          .expect(202);
+        assert.deepEqual(Object.keys(body.data).sort(), ['challengeId', 'localMailbox']);
+        assert.equal(body.data.localMailbox, false);
+        return body.data.challengeId as string;
+      };
+      const verification = (id: string) => {
+        const message = sent.find((item) => item.id === id)!;
+        assert.deepEqual(message.to, [email]);
+        return { challengeId: id, code: message.text.match(/\b\d{6}\b/)![0] };
+      };
+      const required = await publicApi.post('/api/v1/auth/register').send(profile).expect(422);
+      assert.equal(required.body.error.code, 'EMAIL_OTP_REQUIRED');
+      assert.equal(
+        await one(db.pool, 'SELECT id FROM users WHERE email_normalized=$1', [email]),
+        undefined,
+      );
+      const signup = await issue('REGISTER', email.toUpperCase());
+      await jobs.dispatch();
+      const emailVerification = verification(signup);
+      assert.match(sent[0].subject, /đăng ký/);
+      await publicApi.post('/api/v1/auth/email-otp/login').send(emailVerification).expect(400);
+      await publicApi
+        .post('/api/v1/auth/register')
+        .send({ ...profile, email: 'changed@example.test', emailVerification })
+        .expect(400);
+      const created = await publicApi
+        .post('/api/v1/auth/register')
+        .send({ ...profile, emailVerification })
+        .expect(201);
+      assert.equal(created.body.data.accountType, 'USER');
+      await publicApi
+        .post('/api/v1/auth/register')
+        .send({ ...profile, emailVerification })
+        .expect(400);
+
+      await publicApi
+        .post('/api/v1/auth/email-otp/request')
+        .send({ purpose: 'LOGIN', email: 'unknown@example.test' })
+        .expect(404)
+        .expect((r) => assert.equal(r.body.error.code, 'ACCOUNT_NOT_REGISTERED'));
+      const superseded = await issue('LOGIN');
+      await jobs.dispatch();
+      assert.equal(sent.length, 2);
+      const login = await issue('LOGIN');
+      await Promise.all([jobs.dispatch(), jobs.dispatch()]);
+      assert.equal(sent.length, 3);
+      assert.match(sent[2].subject, /đăng nhập/);
+      await publicApi
+        .post('/api/v1/auth/email-otp/login')
+        .send(verification(superseded))
+        .expect(400);
+      const codes = await Promise.all(
+        [1, 2].map(() => publicApi.post('/api/v1/auth/email-otp/login').send(verification(login))),
+      );
+      assert.deepEqual(codes.map((result) => result.status).sort(), [200, 400]);
+      const session = codes.find((result) => result.status === 200)!.body.data.accessToken;
+      const identity = await publicApi
+        .get('/api/v1/me')
+        .auth(session, { type: 'bearer' })
+        .expect(200);
+      assert.equal(identity.body.data.emailNormalized, email);
+      await publicApi
+        .post('/api/v1/auth/login')
+        .send({ identifier: email, password: registrationPassword })
+        .expect(200);
+    } finally {
+      Object.assign(env, previous);
+    }
+  });
+
+  it('email OTP preserves the seller location and expires private test codes before creating a store', async () => {
+    const env = app.get<Env>(ENV);
+    const previous = env.EMAIL_OTP_LOCAL;
+    env.EMAIL_OTP_LOCAL = 'true';
+    try {
+      const publicApi = request(app.getHttpServer());
+      const profile = sellerRegistration();
+      await publicApi.post('/api/v1/auth/register').send(profile).expect(422);
+      const issue = async () => {
+        const { body } = await publicApi
+          .post('/api/v1/auth/email-otp/request')
+          .send({ email: profile.email, purpose: 'REGISTER' })
+          .expect(202);
+        assert.equal(body.data.localMailbox, true);
+        assert.equal(body.data.localCode, undefined);
+        const challengeId = body.data.challengeId;
+        await app.get(JobsService).dispatch();
+        const code = (
+          await readFile(join(uploadRoot, 'email-otp-local', challengeId + '.txt'), 'utf8')
+        ).trim();
+        return { challengeId, code };
+      };
+      const expired = await issue();
+      await db.pool.query(
+        "UPDATE auth_email_challenges SET expires_at=now()-interval '1 second' WHERE id=$1",
+        [expired.challengeId],
+      );
+      await publicApi
+        .post('/api/v1/auth/register')
+        .send({ ...profile, emailVerification: expired })
+        .expect(400);
+      const emailVerification = await issue();
+      const { body } = await publicApi
+        .post('/api/v1/auth/register')
+        .send({ ...profile, emailVerification })
+        .expect(201);
+      const store = await one(db.pool, 'SELECT name, latitude, longitude FROM stores WHERE id=$1', [
+        body.data.storeId,
+      ]);
+      assert.equal(store?.name, profile.storeName);
+      assert.equal(Number(store?.latitude), profile.location.latitude);
+      assert.equal(Number(store?.longitude), profile.location.longitude);
+    } finally {
+      env.EMAIL_OTP_LOCAL = previous;
+    }
+  });
+  it('password recovery enforces expiry, attempt limits and account contact changes', async () => {
+    const publicApi = request(app.getHttpServer()),
+      email = 'limits@example.test',
+      password = 'Changed-passphrase-2026!';
+    const account = (
+      await publicApi
+        .post('/api/v1/auth/register')
+        .send({ accountType: 'USER', name: 'Kiểm tra', email, password: registrationPassword })
+        .expect(201)
+    ).body.data;
+    const issue = async () => {
+      const id = (
+        await publicApi
+          .post('/api/v1/auth/password-reset/request')
+          .send({ identifier: email })
+          .expect(202)
+      ).body.data.challengeId;
+      await app.get(JobsService).dispatch();
+      return {
+        id,
+        code: (
+          await readFile(join(uploadRoot, 'password-reset-local', id + '.txt'), 'utf8')
+        ).trim(),
+      };
+    };
+    const confirm = (id: string, code: string) =>
+      publicApi
+        .post('/api/v1/auth/password-reset/confirm')
+        .send({ challengeId: id, code, password })
+        .expect(400);
+    const first = await issue();
+    for (let i = 0; i < 5; i++)
+      await confirm(first.id, first.code === '000000' ? '111111' : '000000');
+    await confirm(first.id, first.code);
+    const second = await issue();
+    await db.pool.query(
+      "UPDATE password_recovery SET expires_at=now()-interval '1 second' WHERE id=$1",
+      [second.id],
+    );
+    await confirm(second.id, second.code);
+    const third = await issue();
+    await publicApi
+      .post('/api/v1/auth/password-reset/request')
+      .send({ identifier: email })
+      .expect(429);
+    await publicApi
+      .patch('/api/v1/me')
+      .auth(account.accessToken, { type: 'bearer' })
+      .send({ email: 'changed@example.test' })
+      .expect(200);
+    await confirm(third.id, third.code);
+  });
+  it('password recovery retries real delivery contracts and never exposes the code in HTTP responses', async (t) => {
+    const publicApi = request(app.getHttpServer());
+    const email = 'delivery@example.test',
+      phone = '+84902345678';
+    await publicApi
+      .post('/api/v1/auth/register')
+      .send({ accountType: 'USER', name: 'Gửi mã', email, phone, password: registrationPassword })
+      .expect(201);
+    const env = app.get<Env>(ENV);
+    const previous = { ...env };
+    const sent: { url: string; options: RequestInit }[] = [];
+    t.mock.method(globalThis, 'fetch', async (url: string, options: RequestInit) => {
+      sent.push({ url, options });
+      return new Response(null, { status: sent.length === 1 ? 503 : 200 });
+    });
+    try {
+      for (const partial of [
+        { RESEND_API_KEY: undefined, RESET_EMAIL_FROM: 'shop@example.test' },
+        { RESEND_API_KEY: 'mock-key', RESET_EMAIL_FROM: undefined },
+      ]) {
+        Object.assign(env, { OTP_MODE: 'local', ...partial });
+        const response = await publicApi
+          .post('/api/v1/auth/password-reset/request')
+          .send({ identifier: email })
+          .expect(503);
+        assert.equal(response.body.error.code, 'RECOVERY_UNAVAILABLE');
+      }
+      Object.assign(env, {
+        OTP_MODE: 'local',
+        RESEND_API_KEY: 'mock-key',
+        RESET_EMAIL_FROM: 'shop@example.test',
+        TWILIO_ACCOUNT_SID: 'AC' + '0'.repeat(32),
+        TWILIO_AUTH_TOKEN: 'mock-token',
+        RESET_SMS_FROM: '+15550000000',
+      });
+      const issue = async (identifier: string) => {
+        const result = (
+          await publicApi
+            .post('/api/v1/auth/password-reset/request')
+            .send({ identifier })
+            .expect(202)
+        ).body.data;
+        assert.deepEqual(Object.keys(result).sort(), ['challengeId', 'localMailbox']);
+        assert.equal(result.localMailbox, false);
+        return result.challengeId;
+      };
+      const id = await issue(email);
+      const jobs = app.get(JobsService);
+      await jobs.dispatch();
+      await jobs.dispatch();
+      assert.equal(sent.length, 1);
+      await db.pool.query('UPDATE password_recovery SET next_delivery_at=now() WHERE id=$1', [id]);
+      await jobs.dispatch();
+      assert.equal(sent.length, 2);
+      assert.equal(sent[1].url, 'https://api.resend.com/emails');
+      assert.equal(new Headers(sent[1].options.headers).get('Idempotency-Key'), id);
+      const message = JSON.parse(String(sent[1].options.body));
+      assert.deepEqual(message.to, [email]);
+      assert.equal(message.from, 'shop@example.test');
+      const emailCode = String(message.text).match(/\b\d{6}\b/)![0];
+      assert.equal(sent[0].options.body, sent[1].options.body);
+      await publicApi
+        .post('/api/v1/auth/password-reset/confirm')
+        .send({ challengeId: id, code: emailCode, password: 'Password-after-email-2026!' })
+        .expect(200);
+      env.OTP_MODE = 'disabled';
+      const smsId = await issue(phone);
+      await jobs.dispatch();
+      assert.match(
+        sent[2].url,
+        /^https:\/\/api\.twilio\.com\/2010-04-01\/Accounts\/AC0+\/Messages\.json$/,
+      );
+      const body = sent[2].options.body as URLSearchParams;
+      assert.equal(body.get('To'), phone);
+      const code = body.get('Body')!.match(/\b\d{6}\b/)![0];
+      await publicApi
+        .post('/api/v1/auth/password-reset/confirm')
+        .send({ challengeId: smsId, code, password: 'Password-after-sms-2026!' })
+        .expect(200);
+    } finally {
+      for (const key of [
+        'OTP_MODE',
+        'RESEND_API_KEY',
+        'RESET_EMAIL_FROM',
+        'TWILIO_ACCOUNT_SID',
+        'TWILIO_AUTH_TOKEN',
+        'RESET_SMS_FROM',
+      ] as const) {
+        Object.assign(env, { [key]: previous[key] });
+      }
+    }
+  });
   it('registers email users, hashes passwords and supports normalized email login', async () => {
     const registration = await request(app.getHttpServer())
       .post('/api/v1/auth/register')
@@ -2606,10 +4759,13 @@ describe('ShopGo PostgreSQL integration', () => {
       .post('/api/v1/auth/login')
       .send({ identifier: 'customer@example.test', password: 'wrong-password' })
       .expect(401);
-    await request(app.getHttpServer())
-      .post('/api/v1/auth/login')
-      .send({ identifier: 'absent@example.test', password: 'wrong-password' })
-      .expect(401);
+    for (const identifier of ['absent@example.test', '0900000199']) {
+      await request(app.getHttpServer())
+        .post('/api/v1/auth/login')
+        .send({ identifier, password: 'wrong-password' })
+        .expect(404)
+        .expect((r) => assert.equal(r.body.error.code, 'ACCOUNT_NOT_REGISTERED'));
+    }
   });
   it('normalizes Vietnamese phone registration and rejects duplicate identities', async () => {
     const input = {
@@ -2768,12 +4924,15 @@ describe('ShopGo PostgreSQL integration', () => {
       1,
     );
   });
-  it('persists password login rate limit even when credentials are invalid', async () => {
+  it('persists the password login rate limit for unregistered identifiers', async () => {
     for (let i = 0; i < 12; i++)
       await request(app.getHttpServer())
         .post('/api/v1/auth/login')
         .send({ identifier: 'rate@example.test', password: 'invalid-password' })
-        .expect(401);
+        .expect(404)
+        .expect((response) =>
+          assert.strictEqual(response.body.error.code, 'ACCOUNT_NOT_REGISTERED'),
+        );
     const response = await request(app.getHttpServer())
       .post('/api/v1/auth/login')
       .send({ identifier: 'rate@example.test', password: 'invalid-password' })

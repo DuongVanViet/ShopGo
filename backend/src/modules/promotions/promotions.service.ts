@@ -124,7 +124,7 @@ export class PromotionsService {
       const sum = await one(
         tx,
         `SELECT COALESCE(sum(ci.quantity::numeric*(${storePrice})),0) AS subtotal FROM cart_items ci
-         JOIN store_skus ss ON ss.sku_id=ci.sku_id AND ss.store_id=$2 WHERE ci.cart_id=$1`,
+         JOIN store_skus ss ON ss.sku_id=ci.sku_id AND ss.store_id=$2 JOIN inventory_balances b ON b.sku_id=ss.sku_id AND b.store_id=ss.store_id WHERE ci.cart_id=$1`,
         [cart?.id ?? null, input.storeId],
       );
       const subtotal = Number(sum!.subtotal);

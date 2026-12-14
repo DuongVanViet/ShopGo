@@ -15,6 +15,8 @@ interface Options {
   token?: string | null;
   signal?: AbortSignal;
   idempotent?: boolean;
+  keepalive?: boolean;
+  timeoutMs?: number;
 }
 export async function api<T>(path: string, options: Options = {}): Promise<T> {
   const method = options.method ?? 'GET';
@@ -34,14 +36,14 @@ export async function api<T>(path: string, options: Options = {}): Promise<T> {
     headers['Idempotency-Key'] = pendingKeys.get(fingerprint)!;
   }
   try {
+    const timeout = AbortSignal.timeout(options.timeoutMs ?? 18000);
     const response = await fetch(`/api/v1${path}`, {
       method,
       headers,
       body,
       cache: 'no-store',
-      signal: options.signal
-        ? AbortSignal.any([options.signal, AbortSignal.timeout(18000)])
-        : AbortSignal.timeout(18000),
+      keepalive: options.keepalive,
+      signal: options.signal ? AbortSignal.any([options.signal, timeout]) : timeout,
     });
     const result = await response.json().catch(() => null);
     if (!response.ok) {

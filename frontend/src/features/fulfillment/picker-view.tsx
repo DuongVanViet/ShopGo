@@ -1,4 +1,8 @@
 'use client';
+import { ProposeReplacement, SubstitutionHistory } from './substitutions';
+import { BagEditor, BagSummary, firstBag } from './bag-locations';
+import { StockIssue } from './stock-issue';
+import { Fragment } from 'react';
 import Link from 'next/link';
 import { useEffect, useState } from 'react';
 import {
@@ -19,20 +23,43 @@ import type { Order, OrderItem, Page } from '@/types';
 
 export function PickerView() {
   const shop = useShop(),
-    [filter, setFilter] = useState('CONFIRMED'),
+    [filter, setFilter] = useState('ALL'),
+    [cursor, setCursor] = useState(''),
+    [bags, setBags] = useState(() => [firstBag()]),
+    [replacementAfterReport, setReplacementAfterReport] = useState<string | null>(null),
     [selected, setSelected] = useState<string | null>(null),
     [busy, setBusy] = useState(false),
     [error, setError] = useState<unknown>(null);
   useEffect(() => {
     setSelected(null);
+    setCursor('');
     setError(null);
   }, [shop.user?.id, shop.store?.id]);
   const permitted = canAccessStoreRole(shop.user, shop.store?.id, ['PICKER']);
-  const list = useResource<Page<Order>>(
-    permitted && shop.store ? `/stores/${shop.store.id}/orders?limit=100&status=${filter}` : null,
+  useEffect(() => {
+    setBags([firstBag()]);
+    setReplacementAfterReport(null);
+  }, [selected]);
+  const list = useResource<
+    Page<
+      Order & {
+        bucket: string;
+        startsAt: string;
+        pickerName: string | null;
+        pickerId: string | null;
+        itemCount: number;
+      }
+    >
+  >(
+    permitted && shop.store
+      ? `/stores/${shop.store.id}/work/queue?group=${filter}&cursor=${cursor}`.replace(
+          /&cursor=$/,
+          '',
+        )
+      : null,
     8000,
   );
-  const detail = useResource<Order>(permitted && selected ? `/orders/${selected}` : null);
+  const detail = useResource<Order>(permitted && selected ? `/orders/${selected}` : null, 5000);
   async function claim(order: Order) {
     if (!shop.store) return;
     setBusy(true);
@@ -45,6 +72,7 @@ export function PickerView() {
         body: { expectedVersion: order.version },
       });
       setSelected(order.id);
+      setCursor('');
       setFilter('PICKING');
       detail.refresh();
       list.refresh();
@@ -65,7 +93,7 @@ export function PickerView() {
         method: 'POST',
         token: shop.token,
         idempotent: true,
-        body: { expectedVersion: detail.data.version },
+        body: { expectedVersion: detail.data.version, bags },
       });
       detail.refresh();
       list.refresh();
@@ -101,16 +129,22 @@ export function PickerView() {
             </div>
           }
         />
-        <div className="filters">
+        <div className="filters" role="group" aria-label="Lọc việc soạn hàng">
           {[
-            ['CONFIRMED', 'Đơn chờ soạn'],
+            ['ALL', 'Tất cả việc đang mở'],
+            ['SOON', 'Sắp đến giờ nhận'],
             ['PICKING', 'Đang soạn'],
+            ['LATER', 'Còn thời gian'],
             ['READY', 'Đã sẵn sàng'],
           ].map(([value, label]) => (
             <button
               key={value}
               className={`filter-button ${filter === value ? 'active' : ''}`}
-              onClick={() => setFilter(value)}
+              aria-pressed={filter === value}
+              onClick={() => {
+                setFilter(value);
+                setCursor('');
+              }}
             >
               {label}
             </button>
@@ -127,38 +161,70 @@ export function PickerView() {
                 <Empty title="Chưa có đơn trong mục này" />
               </div>
             ) : (
-              list.data.items.map((order) => (
-                <div
-                  className={`ops-card ${selected === order.id ? 'selected' : ''}`}
-                  key={order.id}
-                >
-                  <div className="row between">
-                    <h3>{shortCode(order.code)}</h3>
-                    <Badge status={order.status} />
-                  </div>
-                  <p>
-                    {dateTime(order.createdAt)} · {money(order.total)}
-                  </p>
-                  {order.status === 'CONFIRMED' ? (
-                    <button
-                      className="button small wide"
-                      disabled={busy}
-                      onClick={() => void claim(order)}
-                    >
-                      <ClipboardList size={15} />
-                      Nhận soạn đơn này
-                    </button>
-                  ) : (
-                    <button
-                      className="button secondary small wide"
-                      onClick={() => setSelected(order.id)}
-                    >
-                      Xem danh sách hàng
-                    </button>
-                  )}
-                </div>
-              ))
+              ['SOON', 'PICKING', 'LATER', 'READY'].map((bucket) => {
+                const items = list.data!.items.filter((o) => o.bucket === bucket);
+                if (!items.length) return null;
+                return (
+                  <section className="stack" key={bucket}>
+                    <h2>
+                      {
+                        {
+                          SOON: 'Sắp đến giờ nhận · trong 60 phút',
+                          PICKING: 'Đang soạn',
+                          LATER: 'Còn thời gian',
+                          READY: 'Đã sẵn sàng',
+                        }[bucket]
+                      }
+                    </h2>
+                    {items.map((order) => (
+                      <div
+                        className={`ops-card ${selected === order.id ? 'selected' : ''}`}
+                        key={order.id}
+                      >
+                        <div className="row between">
+                          <h3>{shortCode(order.code)}</h3>
+                          <Badge status={order.status} />
+                        </div>
+                        <p>
+                          Hẹn {dateTime(order.startsAt)} · {order.itemCount} món ·{' '}
+                          {money(order.total)}
+                        </p>
+                        <small>{order.pickerName ?? 'Chưa có người nhận soạn'}</small>
+                        {order.status === 'CONFIRMED' ? (
+                          <button
+                            className="button small wide"
+                            disabled={busy}
+                            onClick={() => void claim(order)}
+                          >
+                            <ClipboardList size={15} />
+                            Nhận soạn đơn này
+                          </button>
+                        ) : (
+                          <button
+                            className="button secondary small wide"
+                            onClick={() => setSelected(order.id)}
+                          >
+                            Xem danh sách hàng
+                          </button>
+                        )}
+                      </div>
+                    ))}
+                  </section>
+                );
+              })
             )}
+            <div className="row">
+              {cursor && (
+                <button className="text-button" onClick={() => setCursor('')}>
+                  Trang đầu
+                </button>
+              )}
+              {list.data?.nextCursor && (
+                <button className="text-button" onClick={() => setCursor(list.data!.nextCursor!)}>
+                  Trang tiếp
+                </button>
+              )}
+            </div>
           </aside>
           <section className="panel">
             <ErrorBox error={detail.error} retry={detail.refresh} />
@@ -182,24 +248,52 @@ export function PickerView() {
                   </div>
                   <Badge status={detail.data.status} />
                 </div>
-                {detail.data.items?.map((item) => (
-                  <PickItem
-                    key={`${item.id}:${detail.data!.version}`}
-                    item={item}
-                    order={detail.data!}
-                    disabled={busy || detail.data!.status !== 'PICKING'}
-                    refresh={() => {
-                      detail.refresh();
-                      list.refresh();
-                    }}
-                  />
+                <SubstitutionHistory staff order={detail.data} refresh={detail.refresh} />
+                {detail.data.items?.map((item, index, items) => (
+                  <Fragment key={item.id}>
+                    {(index === 0 || item.zone !== items[index - 1].zone) && (
+                      <h3>{item.zone ?? 'Chưa gán khu vực'}</h3>
+                    )}
+                    <PickItem
+                      key={`${item.id}:${detail.data!.version}`}
+                      item={item}
+                      order={detail.data!}
+                      openReplacement={replacementAfterReport === item.id}
+                      requestReplacement={() => setReplacementAfterReport(item.id)}
+                      disabled={
+                        busy ||
+                        detail.data!.pickerId !== shop.user?.id ||
+                        detail.data!.status !== 'PICKING' ||
+                        detail.data!.substitutions?.some(
+                          (p) => p.itemId === item.id && p.status === 'PENDING',
+                        ) === true
+                      }
+                      refresh={() => {
+                        detail.refresh();
+                        list.refresh();
+                      }}
+                    />
+                  </Fragment>
                 ))}
-                {detail.data.status === 'PICKING' && (
+                {detail.data.status === 'PICKING' && detail.data.pickerId === shop.user?.id && (
+                  <BagEditor bags={bags} change={setBags} />
+                )}
+                {detail.data.status === 'READY' && <BagSummary bags={detail.data.bags} />}
+                {detail.data.status === 'PICKING' && detail.data.pickerId === shop.user?.id && (
                   <button
                     className="button wide"
                     style={{ marginTop: 24 }}
                     disabled={
-                      busy || detail.data.items?.some((i) => i.pickedQuantity !== i.quantity)
+                      busy ||
+                      bags.some(
+                        (b) =>
+                          !b.location.trim() ||
+                          !Number.isInteger(b.quantity) ||
+                          b.quantity < 1 ||
+                          b.quantity > 999,
+                      ) ||
+                      detail.data.substitutions?.some((p) => p.status === 'PENDING') ||
+                      detail.data.items?.some((i) => i.pickedQuantity !== i.quantity)
                     }
                     onClick={() => void ready()}
                   >
@@ -225,15 +319,20 @@ function PickItem({
   item,
   order,
   disabled,
+  openReplacement,
+  requestReplacement,
   refresh,
 }: {
   item: OrderItem;
   order: Order;
   disabled: boolean;
+  openReplacement: boolean;
+  requestReplacement: () => void;
   refresh: () => void;
 }) {
   const shop = useShop(),
     [barcode, setBarcode] = useState(''),
+    [lotCode, setLotCode] = useState(''),
     [quantity, setQuantity] = useState(item.quantity),
     [busy, setBusy] = useState(false),
     [error, setError] = useState<unknown>(null);
@@ -246,7 +345,12 @@ function PickItem({
         method: 'PUT',
         token: shop.token,
         idempotent: true,
-        body: { barcode, pickedQuantity: quantity, expectedVersion: order.version },
+        body: {
+          barcode,
+          lotCode: lotCode || undefined,
+          pickedQuantity: quantity,
+          expectedVersion: order.version,
+        },
       });
       refresh();
     } catch (e) {
@@ -260,10 +364,49 @@ function PickItem({
     <div className={`pick-item ${item.pickedQuantity === item.quantity ? 'done' : ''}`}>
       <div>
         <h3>{item.name}</h3>
+        {item.zone && (
+          <strong>{[item.zone, item.aisle, item.bin].filter(Boolean).join(' → ')}</strong>
+        )}
+        {item.expiresOn && (
+          <small>
+            {item.lotCode && `Lô ${item.lotCode} · `}Hạn dùng{' '}
+            {item.expiresOn.split('-').reverse().join('/')}
+          </small>
+        )}
         <small>
           {item.skuCode} · Cần {item.quantity} đơn vị
         </small>
-        <small>Mã hàng: {item.barcode ?? item.skuCode}</small>
+        <small>Mã đối chiếu: {item.parentBarcode ?? item.barcode ?? item.skuCode}</small>
+        {order.status === 'PICKING' && (
+          <StockIssue
+            order={order}
+            item={item}
+            refresh={refresh}
+            onPropose={
+              item.allowSubstitution &&
+              !disabled &&
+              !item.pickedQuantity &&
+              !order.substitutions?.some((p) => p.status === 'PENDING')
+                ? requestReplacement
+                : undefined
+            }
+          />
+        )}
+        <small>
+          {item.allowSubstitution ? 'Khách cho phép đề xuất món thay thế' : 'Giữ đúng sản phẩm'}
+        </small>
+        {item.allowSubstitution &&
+          !disabled &&
+          !item.pickedQuantity &&
+          !order.substitutions?.some((p) => p.status === 'PENDING') && (
+            <ProposeReplacement
+              key={String(openReplacement)}
+              initiallyOpen={openReplacement}
+              order={order}
+              item={item}
+              refresh={refresh}
+            />
+          )}
         <div style={{ marginTop: 10 }}>
           {item.pickedQuantity === item.quantity ? (
             <span className="badge">
@@ -295,6 +438,18 @@ function PickItem({
             required
           />
         </label>
+        {item.lotCode && (
+          <label>
+            Mã lô trên bao bì
+            <input
+              value={lotCode}
+              maxLength={40}
+              onChange={(e) => setLotCode(e.target.value)}
+              required={barcode !== item.skuCode}
+              disabled={disabled || busy}
+            />
+          </label>
+        )}
         <div className="row">
           <label style={{ width: 85 }}>
             Số lượng

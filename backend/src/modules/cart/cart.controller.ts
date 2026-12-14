@@ -1,4 +1,15 @@
-import { Body, Controller, Delete, Get, Inject, Param, Post, Put, Query } from '@nestjs/common';
+import {
+  Body,
+  Controller,
+  Delete,
+  Get,
+  Headers,
+  Inject,
+  Param,
+  Post,
+  Put,
+  Query,
+} from '@nestjs/common';
 import { ApiBearerAuth, ApiTags } from '@nestjs/swagger';
 import { z } from 'zod';
 import { Actor, CurrentActor } from '../../common/context';
@@ -10,6 +21,24 @@ import { CartService } from './cart.service';
 @Controller()
 export class CartController {
   constructor(@Inject(CartService) private readonly cart: CartService) {}
+  @Post('cart/products/:skuId/lots') lots(
+    @CurrentActor() a: Actor,
+    @Param('skuId') sku: string,
+    @Body() b: unknown,
+    @Headers('idempotency-key') key?: string,
+  ) {
+    const input = parse(
+      z
+        .object({
+          storeId: uuid,
+          quantity: z.number().int().min(1).max(1000),
+          confirmation: z.string().length(64).optional(),
+        })
+        .strict(),
+      b,
+    );
+    return this.cart.allocateLots(a, id(sku), input, key);
+  }
   @Get('cart') get(@CurrentActor() actor: Actor, @Query() query: unknown) {
     return this.cart.get(actor, parse(z.object({ storeId: uuid }).strict(), query).storeId);
   }

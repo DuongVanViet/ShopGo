@@ -1,4 +1,7 @@
 'use client';
+import { ArrivalQueue } from '@/features/orders/pickup-actions';
+import { BagSummary } from './bag-locations';
+import { ShiftHandover } from './shift-handover';
 import Link from 'next/link';
 import { useEffect, useState } from 'react';
 import { Banknote, CheckCircle2, PackageCheck, ScanLine } from 'lucide-react';
@@ -91,6 +94,8 @@ export function CounterView() {
             </Link>
           }
         />
+        {shop.store && <ArrivalQueue key={shop.store.id} storeId={shop.store.id} />}
+        {shop.store && <ShiftHandover key={'shift' + shop.store.id} storeId={shop.store.id} />}
         <div className="checkout-grid">
           <section className="panel form-stack">
             <h2 className="form-section-title">
@@ -159,6 +164,7 @@ export function CounterView() {
                   <h2 style={{ fontSize: 22 }}>Kiểm tra trước bàn giao</h2>
                   <Badge status={order.status} />
                 </div>
+                <BagSummary bags={order.bags} />
                 <table className="order-lines">
                   <tbody>
                     {order.items?.map((item) => (
@@ -195,7 +201,9 @@ export function CounterView() {
                 {order.paymentPlan === 'FULL_ONLINE' && (
                   <div className="info-note">
                     <CheckCircle2 size={17} style={{ display: 'inline', marginRight: 5 }} />
-                    Khách đã thanh toán toàn bộ online. Không thu thêm tại quầy.
+                    {order.checkoutTotal != null && remainingAmount > 0
+                      ? `Còn thu chênh lệch thay món: ${money(remainingAmount)}`
+                      : 'Khách đã thanh toán toàn bộ online. Không thu thêm tại quầy.'}
                   </div>
                 )}
                 {needsCashCollection ? (

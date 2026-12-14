@@ -63,6 +63,10 @@ export class CatalogController {
             .enum(['true', 'false'])
             .transform((v) => v === 'true')
             .optional(),
+          useSoon: z
+            .enum(['true', 'false'])
+            .transform((v) => v === 'true')
+            .optional(),
           inStock: z
             .enum(['true', 'false'])
             .transform((v) => v === 'true')
@@ -85,10 +89,14 @@ export class CatalogController {
   @Get(':storeId/slots') slots(@Param('storeId') store: string, @Query() query: unknown) {
     const input = parse(
       z
-        .object({ date: z.string().date().optional(), method: z.literal('PICKUP').optional() })
+        .object({
+          date: z.string().date().optional(),
+          method: z.literal('PICKUP').optional(),
+          sort: z.enum(['occupancy', 'prep']).optional(),
+        })
         .strict(),
       query,
     );
-    return this.catalog.slots(id(store), input.date);
+    return this.catalog.slots(id(store), input.date, input.sort);
   }
 }

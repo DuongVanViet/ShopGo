@@ -10,7 +10,9 @@ import '@/styles/retail-orders.css';
 import '@/styles/promotions.css';
 import '@/styles/reviews.css';
 import '@/styles/chat.css';
+import '@/styles/workspace.css';
 import 'leaflet/dist/leaflet.css';
+import '@/styles/mobile.css';
 export const metadata: Metadata = {
   title: { default: 'ShopGo — Mua tươi ngon, nhận thảnh thơi', template: '%s | ShopGo' },
   description: 'Chọn thực phẩm tại cửa hàng, đặt giờ và ghé nhận với ShopGo.',

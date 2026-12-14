@@ -16,14 +16,16 @@ import { z } from 'zod';
 import { Actor, ApiRequest, CurrentActor } from '../../common/context';
 import { id, money, pageSchema, parse, uuid, version } from '../../common/validation';
 import { FulfillmentService } from './fulfillment.service';
+import { bagsSchema } from './store-operations.controller';
 
 const base = z.object({ expectedVersion: version });
 const schemas: Record<string, z.ZodObject<any>> = {
   claim: base.strict(),
-  ready: base.strict(),
+  ready: base.extend({ bags: bagsSchema.optional() }).strict(),
   pick: base
     .extend({
       barcode: z.string().min(1).max(100),
+      lotCode: z.string().trim().min(1).max(40).optional(),
       pickedQuantity: z.number().int().min(0).max(1000),
     })
     .strict(),
@@ -45,6 +47,20 @@ const schemas: Record<string, z.ZodObject<any>> = {
       quantity: z.number().int().positive().max(1000),
       category: z.enum(['MISSING', 'DAMAGED']),
       note: z.string().min(3).max(1000),
+      counted: z.number().int().min(0).max(1000000000).optional(),
+      photo: z
+        .string()
+        .max(52000)
+        .regex(/^data:image\/jpeg;base64,[A-Za-z0-9+/]+=*$/)
+        .refine((value) => {
+          const bytes = Buffer.from(value.slice(value.indexOf(',') + 1), 'base64');
+          return (
+            bytes.length >= 4 &&
+            bytes.readUInt16BE(0) === 0xffd8 &&
+            bytes.readUInt16BE(bytes.length - 2) === 0xffd9
+          );
+        }, 'Ảnh JPEG không hợp lệ.')
+        .optional(),
     })
     .strict(),
 };

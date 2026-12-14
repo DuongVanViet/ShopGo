@@ -202,6 +202,10 @@ Khách lấy `GET /orders/{id}/pickup-token`, response có Cache-Control no-stor
 
 Phải gửi đúng `amountRemaining` server trả về: thường là 85% còn lại của đơn cọc; đơn `FULL_ONLINE` không tạo collection. Sau đó `/handover` với token và version mới nhất. Cả hai thao tác cần Idempotency-Key. Backend chặn thu khi chưa đủ cọc, thu sai số tiền hoặc thu lần hai. Handover mới trừ onHand/reserved và dùng QR; slot FULFILLED vẫn chiếm capacity phục vụ ban đầu.
 
+## Thanh toán qua ZaloPay
+
+Đặt `PAYMENT_MODE=zalopay`, cấu hình HTTPS và bộ khóa ứng với môi trường. Khách mở liên kết ZaloPay trên trang chi tiết đơn. Backend xác nhận số tiền qua callback có chữ ký hoặc qua truy vấn đối soát của worker. Các bước cho Docker nằm trong [hướng dẫn triển khai](../docs/11-deploy).
+
 ## Thanh toán sandbox
 
 Đặt `PAYMENT_MODE=sandbox` và secret ngẫu nhiên `PAYMENT_WEBHOOK_SECRET` trong env, khởi động lại API. Cả `ONLINE` và `PAY_AT_PICKUP` với tổng lớn hơn 0 đều tạo `PENDING_PAYMENT`; attempt thu lần lượt 100% hoặc khoản cọc 15% đã snapshot. `POST /orders/{id}/payment-attempts` với expectedVersion và idempotency key tạo reference. Không có trang thu tiền thật.
@@ -232,7 +236,7 @@ Header `X-Webhook-Timestamp` là Unix seconds, lệch tối đa 300 giây. `X-We
 
 ## AI Gateway và đề xuất giỏ
 
-Backend đã có adapter gọi một AI service tin cậy qua `AI_SERVICE_URL`, `AI_SERVICE_TOKEN` và deadline `AI_TIMEOUT_MS`. Không cấu hình thì `/messages` trả 503; không dùng câu trả lời mẫu thay cho AI. Hợp đồng `/chat`, dữ liệu được gửi và giới hạn kiểm chứng ở [AI_CONTRACT.md](AI_CONTRACT.md). Mô hình/agent/RAG chạy ở AI service riêng, chưa được triển khai tại đây.
+Mầm tra danh mục và chính sách của cửa hàng ngay khi chạy backend. Để bật hội thoại tự do, đặt `GEMINI_API_KEY` trong `backend/.env` và khởi động lại tiến trình backend. Có thể chọn model qua `GEMINI_MODEL`. Adapter riêng tiếp tục dùng `AI_SERVICE_URL` và `AI_SERVICE_TOKEN`. [Cấu hình, dữ liệu gửi đi và hợp đồng hội thoại](AI_CONTRACT.md)
 
 Có thể kiểm tra quy trình proposal mà không cần model bằng `POST /assistant/proposals`:
 
@@ -265,7 +269,7 @@ Test bao gồm auth/OTP, quyền chéo, quote stale, tranh chấp SKU/slot/vouch
 
 ## Giới hạn hiện tại
 
-- Chưa tích hợp OTP/SMS thật, VNPay/MoMo/ZaloPay/Stripe, email/push/Zalo hoặc model/RAG thực. Online và refund chỉ là simulator local; chat trả 503 khi chưa nối AI service.
+- Cổng thu tiền online hiện hỗ trợ ZaloPay. Yêu cầu hoàn tiền ZaloPay được ghi nhận trong ShopGo để người phụ trách đối soát và hoàn qua cổng merchant. VNPay, MoMo và Stripe chưa được tích hợp.
 - Chưa có đổi trả từng phần, hoàn tiền mặt tự động, giao hàng/shipper/COD, loyalty/review, hàng cân ký, tồn theo lô và tối ưu tuyến.
 - Hủy đơn đã thu tiền mặt bị chặn bằng CASH_REFUND_REVIEW_REQUIRED để không mất nghĩa vụ hoàn; cần quy trình tiền mặt riêng trước mở nghiệp vụ đó.
 - Chưa có OAuth2/OIDC/JWT, provider SSO, realtime WebSocket, hàng đợi ngoài DB, analytics warehouse và metrics stack. Client dùng polling trạng thái.

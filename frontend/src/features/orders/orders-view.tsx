@@ -1,4 +1,6 @@
 'use client';
+import { ArrivalButton, ReorderButton } from './pickup-actions';
+import { SubstitutionHistory } from '@/features/fulfillment/substitutions';
 import Link from 'next/link';
 import { useEffect, useState } from 'react';
 import {
@@ -44,6 +46,7 @@ interface PaymentAttempt {
   sandbox?: boolean;
   instructions?: string;
   checkoutUrl?: string;
+  gatewayEnvironment?: 'sandbox' | 'production';
 }
 
 const progressSteps = [
@@ -84,6 +87,7 @@ function OrderProgress({ order }: { order: Order }) {
           <div
             className={`retail-order-progress-step${completed ? ' is-complete' : ''}${current ? ' is-current' : ''}`}
             key={step.label}
+            aria-current={current ? 'step' : undefined}
           >
             <span className="retail-order-progress-icon">
               <Icon size={22} />
@@ -97,9 +101,9 @@ function OrderProgress({ order }: { order: Order }) {
   );
 }
 
-export function OrdersView() {
+export function OrdersView({ initialStatus = '' }: { initialStatus?: 'COMPLETED' | '' }) {
   const shop = useShop(),
-    [status, setStatus] = useState(''),
+    [status, setStatus] = useState<string>(initialStatus),
     [cursor, setCursor] = useState('');
   const orders = useResource<Page<Order>>(
     shop.user
@@ -128,7 +132,11 @@ export function OrdersView() {
             Cập nhật
           </button>
         </header>
-        <div className="filters retail-order-filters">
+        <div
+          className="filters retail-order-filters"
+          role="group"
+          aria-label="Lọc theo trạng thái đơn"
+        >
           {[
             ['', 'Tất cả'],
             ['PENDING_PAYMENT', 'Chờ thanh toán'],
@@ -141,6 +149,7 @@ export function OrdersView() {
             <button
               className={`filter-button ${status === value ? 'active' : ''}`}
               key={value}
+              aria-pressed={status === value}
               onClick={() => {
                 setStatus(value);
                 setCursor('');
@@ -211,6 +220,10 @@ export function OrdersView() {
   );
 }
 export function OrderDetail({ id }: { id: string }) {
+  const { user } = useShop();
+  return <CustomerOrderDetail key={id + ':' + (user?.id ?? '')} id={id} />;
+}
+function CustomerOrderDetail({ id }: { id: string }) {
   const shop = useShop(),
     order = useResource<Order>(shop.user ? `/orders/${id}` : null, 5000);
   const current = order.data,
@@ -223,7 +236,9 @@ export function OrderDetail({ id }: { id: string }) {
     !!current &&
     isCustomerUser(shop.user) &&
     current.userId === shop.user?.id &&
-    ['PARTIALLY_PAID', 'DEPOSIT_PAID', 'PAID'].includes(current.paymentStatus ?? '') &&
+    ['PARTIALLY_PAID', 'DEPOSIT_PAID', 'PAID', 'BALANCE_DUE'].includes(
+      current.paymentStatus ?? '',
+    ) &&
     ['CONFIRMED', 'PICKING', 'READY'].includes(current.status);
   const awaitingDeposit = current?.status === 'PENDING_PAYMENT';
   const pickupBalance = current
@@ -403,6 +418,15 @@ export function OrderDetail({ id }: { id: string }) {
                               : 'Trạng thái sẽ tự cập nhật khi cửa hàng xử lý.'}
                   </p>
                 </section>
+                {current.userId === shop.user?.id && isCustomerUser(shop.user) && (
+                  <>
+                    {current.status === 'READY' && (
+                      <ArrivalButton order={current} refresh={order.refresh} />
+                    )}
+                    {current.status === 'COMPLETED' && <ReorderButton order={current} />}
+                    <SubstitutionHistory order={current} refresh={order.refresh} />
+                  </>
+                )}
                 <section className="panel retail-order-items-card">
                   <div className="panel-heading">
                     <h2>Các món đã chọn</h2>
@@ -439,10 +463,12 @@ export function OrderDetail({ id }: { id: string }) {
                       <div className="payment-breakdown compact" aria-label="Chi tiết tiền cọc">
                         <div>
                           <span>
-                            {current.paymentStatus === 'PARTIALLY_PAID' ||
-                            current.paymentStatus === 'PAID'
-                              ? 'Đã đặt cọc online'
-                              : 'Cần đặt cọc online'}{' '}
+                            {current.checkoutTotal != null
+                              ? 'Tiền cọc ban đầu'
+                              : current.paymentStatus === 'PARTIALLY_PAID' ||
+                                  current.paymentStatus === 'PAID'
+                                ? 'Đã đặt cọc online'
+                                : 'Cần đặt cọc online'}{' '}
                             ({current.depositPercent ?? 15}%)
                           </span>
                           <strong>{money(current.depositAmount)}</strong>
@@ -459,7 +485,10 @@ export function OrderDetail({ id }: { id: string }) {
                     )}
                   {current.paymentPlan === 'FULL_ONLINE' && (
                     <div className="info-note payment-paid-note">
-                      <CreditCard size={17} /> Thanh toán toàn bộ online · không thu thêm tại quầy
+                      <CreditCard size={17} />{' '}
+                      {current.checkoutTotal != null && (current.amountRemaining ?? 0) > 0
+                        ? `Còn trả tại quầy sau khi thay món: ${money(current.amountRemaining)}`
+                        : 'Thanh toán toàn bộ online · không thu thêm tại quầy'}
                     </div>
                   )}
                   <p className="muted">{paymentLabels[current.paymentStatus ?? 'UNPAID']}</p>
@@ -610,7 +639,7 @@ export function OrderDetail({ id }: { id: string }) {
                       <span>
                         Đơn sẽ được chuẩn bị tại{' '}
                         <strong>{current.store?.name ?? 'cửa hàng đã chọn'}</strong>.
-                        {current.paymentPlan === 'DEPOSIT_15' && (pickupBalance ?? 0) > 0
+                        {(pickupBalance ?? 0) > 0
                           ? ` Số tiền còn lại ${money(pickupBalance)} thanh toán khi nhận.`
                           : ' Bạn không cần thanh toán thêm tại quầy.'}
                       </span>
@@ -719,7 +748,10 @@ export function OrderDetail({ id }: { id: string }) {
                         </div>
                         {paymentAttempt.checkoutUrl && !paymentAttempt.sandbox && (
                           <a className="button wide" href={paymentAttempt.checkoutUrl}>
-                            Mở cổng thanh toán <ArrowRight size={16} />
+                            {paymentAttempt.gatewayEnvironment === 'sandbox'
+                              ? 'Mở ZaloPay thử nghiệm'
+                              : 'Thanh toán qua ZaloPay'}{' '}
+                            <ArrowRight size={16} />
                           </a>
                         )}
                         {paymentAttempt.sandbox && (

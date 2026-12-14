@@ -1,16 +1,21 @@
 import { Inject, Injectable } from '@nestjs/common';
-import { storePrice, storePriceFields } from '../catalog/store-price';
+import { storePriceFields } from '../catalog/store-price';
 import { randomUUID } from 'node:crypto';
 import { z } from 'zod';
 import { Db, one, rows, Tx } from '../../database/db';
 import { ENV, Env } from '../../config/env';
 import { Actor } from '../../common/context';
-import { expected } from '../../common/access';
+import { customerAccess, expected } from '../../common/access';
 import { canonical, constantEqual, hash, hmac, randomToken } from '../../common/crypto';
 import { fail, must } from '../../common/errors';
 import { idempotent } from '../../common/idempotency';
 import { CartService } from '../cart/cart.service';
 import { AuthService } from '../auth/auth.service';
+import { shoppingBudget, shoppingContext } from './shopping-context';
+import { fallbackReply, providerReply } from './shopping-reply';
+import { purchaseHistory, purchaseHistoryIntent } from './purchase-history';
+import { asksForGuide, guideArticles } from './guide-retrieval';
+import { shopgoGuide } from './shopgo-guide';
 
 export const proposalInput = z
   .object({
@@ -27,15 +32,6 @@ export const proposalInput = z
   })
   .strict();
 type ProposedItem = z.infer<typeof proposalInput>['items'][number];
-const aiReply = z
-  .object({
-    answer: z.string().min(1).max(5000),
-    items: proposalInput.shape.items.optional(),
-    documentIds: z.array(z.string().uuid()).max(10).default([]),
-    modelVersion: z.string().max(100).optional(),
-  })
-  .strict();
-
 @Injectable()
 export class AiService {
   constructor(
@@ -63,7 +59,7 @@ export class AiService {
     const skuIds = [...quantities.keys()].sort();
     const products = await rows(
       tx,
-      `SELECT ss.sku_id,${storePriceFields},ss.version,s.name,b.on_hand-b.reserved AS available FROM store_skus ss
+      `SELECT ss.sku_id,${storePriceFields},ss.pricing_version,s.name,b.on_hand-b.reserved AS available FROM store_skus ss
       JOIN skus s ON s.id=ss.sku_id JOIN inventory_balances b ON b.sku_id=s.id AND b.store_id=ss.store_id
       JOIN stores st ON st.id=ss.store_id WHERE ss.store_id=$1 AND ss.sku_id=ANY($2::uuid[])
       AND ss.active AND s.active AND st.status='ACTIVE'
@@ -82,7 +78,7 @@ export class AiService {
         name: product.name,
         quantity,
         unitPrice: product.price,
-        priceVersion: product.version,
+        priceVersion: product.pricing_version,
       };
     });
     const cartTotal = snapshot.reduce((sum, item) => sum + item.quantity * item.unitPrice, 0);
@@ -137,9 +133,13 @@ export class AiService {
     };
   }
   create(actor: Actor, input: z.infer<typeof proposalInput>) {
-    return this.db.tx((tx) => this.makeProposal(tx, actor, input));
+    return this.db.tx(async (tx) => {
+      await customerAccess(tx, actor);
+      return this.makeProposal(tx, actor, input);
+    });
   }
   async get(actor: Actor, proposalId: string) {
+    await customerAccess(this.db.pool, actor);
     const proposal = must(
       await one(
         this.db.pool,
@@ -164,11 +164,12 @@ export class AiService {
   apply(
     actor: Actor,
     proposalId: string,
-    input: { confirmationToken: string; expectedCartVersion: number },
+    input: { confirmationToken: string; expectedCartVersion: number; expectedStoreId?: string },
     key: string | undefined,
   ) {
-    return this.db.tx((tx) =>
-      idempotent(tx, actor.id, `proposal.apply:${proposalId}`, key, input, async () => {
+    return this.db.tx(async (tx) => {
+      await customerAccess(tx, actor);
+      return idempotent(tx, actor.id, `proposal.apply:${proposalId}`, key, input, async () => {
         const proposal = must(
           await one(
             tx,
@@ -187,6 +188,8 @@ export class AiService {
             [proposal.cart_id, actor.id],
           ),
         );
+        if (input.expectedStoreId && input.expectedStoreId !== cart.store_id)
+          fail('STORE_CHANGED', 'Đề xuất thuộc cửa hàng khác. Vui lòng kiểm tra lại danh sách.');
         expected(cart, input.expectedCartVersion);
         expected(cart, proposal.cart_version);
         const current = await this.preview(tx, cart, proposal.items, proposal.budget ?? undefined);
@@ -210,81 +213,74 @@ export class AiService {
           [actor.id, hash(canonical({ proposalId, cartVersion: cart.version }))],
         );
         return this.cart.view(tx, updated);
-      }),
-    );
+      });
+    });
   }
   async message(
     actor: Actor,
     conversationId: string,
     input: { message: string; budget?: number; constraints?: string[] },
   ) {
+    await customerAccess(this.db.pool, actor);
     const conversation = must(
-      await one(this.db.pool, 'SELECT * FROM conversations WHERE id=$1 AND user_id=$2', [
-        conversationId,
-        actor.id,
-      ]),
+      await one<{ store_id: string | null }>(
+        this.db.pool,
+        "SELECT c.store_id FROM conversations c LEFT JOIN stores s ON s.id=c.store_id WHERE c.id=$1 AND c.user_id=$2 AND (c.store_id IS NULL OR s.status='ACTIVE')",
+        [conversationId, actor.id],
+      ),
     );
-    if (!this.env.AI_SERVICE_URL || !this.env.AI_SERVICE_TOKEN)
-      fail('AI_UNAVAILABLE', 'AI service chưa được cấu hình.', 503);
     const allowed = await this.db.tx((tx) => this.auth.rate(tx, `ai:${actor.id}`, 20, 60));
     if (!allowed) fail('RATE_LIMITED', 'Vui lòng chờ trước khi hỏi tiếp.', 429);
-    const catalog = await rows(
-      this.db.pool,
-      `SELECT s.id AS "skuId",s.name,${storePrice} AS "unitPrice",b.on_hand-b.reserved AS available FROM store_skus ss
-      JOIN stores st ON st.id=ss.store_id JOIN skus s ON s.id=ss.sku_id
-      JOIN inventory_balances b ON b.store_id=ss.store_id AND b.sku_id=s.id
-      WHERE ss.store_id=$1 AND ss.active AND s.active AND b.on_hand>b.reserved
-      AND (ss.expires_on IS NULL OR ss.expires_on >= (clock_timestamp() AT TIME ZONE st.timezone)::date)
-      ORDER BY s.id LIMIT 100`,
-      [conversation.store_id],
+    const context = await shoppingContext(
+      this.db,
+      conversation.store_id,
+      conversationId,
+      input.message,
     );
-    let reply: z.infer<typeof aiReply>;
+    const budget = shoppingBudget(input.message, context.history, input.budget);
+    const wantsHistory =
+      !asksForGuide(input.message) && purchaseHistoryIntent(input.message, context.history);
+    let reply: Awaited<ReturnType<typeof providerReply>>;
     try {
-      const response = await fetch(new URL('/chat', this.env.AI_SERVICE_URL), {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          Authorization: `Bearer ${this.env.AI_SERVICE_TOKEN}`,
-        },
-        body: JSON.stringify({
-          contractVersion: 1,
-          message: input.message,
-          context: {
-            storeId: conversation.store_id,
-            budget: input.budget,
-            constraints: input.constraints,
-          },
-          catalog,
-        }),
-        signal: AbortSignal.timeout(this.env.AI_TIMEOUT_MS),
-        redirect: 'error',
-      });
-      if (!response.ok) throw new Error('AI upstream unavailable');
-      // Bound the response before buffering; do not trust Content-Length from upstream.
-      const reader = response.body?.getReader();
-      if (!reader) throw new Error('Empty upstream body');
-      const chunks: Buffer[] = [];
-      let bytes = 0;
-      for (;;) {
-        const { done, value } = await reader.read();
-        if (done) break;
-        bytes += value.byteLength;
-        if (bytes > 65536) {
-          await reader.cancel();
-          throw new Error('Upstream body too large');
-        }
-        chunks.push(Buffer.from(value));
-      }
-      reply = aiReply.parse(JSON.parse(Buffer.concat(chunks).toString('utf8')));
+      reply = wantsHistory
+        ? { answer: '', documentIds: [], action: 'purchase_history' }
+        : await providerReply(this.env, conversation.store_id, { ...input, budget }, context);
     } catch {
-      fail(
-        'AI_UNAVAILABLE',
-        'AI service chưa thể trả lời. Vui lòng thử lại hoặc tìm sản phẩm trực tiếp.',
-        503,
-      );
+      if (
+        this.env.GEMINI_API_KEY &&
+        (!conversation.store_id ||
+          !this.env.AI_SERVICE_URL ||
+          asksForGuide(input.message) ||
+          guideArticles(input.message, context.history).length)
+      ) {
+        reply = fallbackReply({ ...input, budget }, context, conversation.store_id);
+      } else
+        fail(
+          'AI_UNAVAILABLE',
+          'AI service chưa thể trả lời. Vui lòng thử lại hoặc tìm sản phẩm trực tiếp.',
+          503,
+        );
     }
-    if (reply.items?.some((item) => !catalog.some((product) => product.skuId === item.skuId)))
+    const history =
+      reply.action === 'purchase_history'
+        ? await purchaseHistory(this.db, actor.id, input.message)
+        : undefined;
+    if (history)
+      reply = {
+        answer: history.answer,
+        documentIds: [],
+        modelVersion: reply.modelVersion ?? 'shopgo-dialogue-v1',
+      };
+    if (
+      reply.items?.length &&
+      (!conversation.store_id ||
+        reply.items.some(
+          (item) => !context.catalog.some((product) => product.skuId === item.skuId),
+        ))
+    )
       fail('AI_INVALID_RESPONSE', 'AI đề xuất SKU ngoài danh mục được cung cấp.', 503);
+    if (reply.items?.length && budget === 0)
+      fail('BUDGET_EXCEEDED', 'Bạn cần nhập ngân sách lớn hơn 0 để lập giỏ.', 422);
     return this.db.tx(async (tx) => {
       must(
         await one(tx, 'SELECT id FROM conversations WHERE id=$1 AND user_id=$2', [
@@ -302,13 +298,14 @@ export class AiService {
         : [];
       if (sources.length !== new Set(reply.documentIds).size)
         fail('AI_INVALID_SOURCE', 'Nguồn trả lời chưa được duyệt hoặc hết hiệu lực.', 503);
-      const proposal = reply.items?.length
-        ? await this.makeProposal(tx, actor, {
-            storeId: conversation.store_id,
-            items: reply.items,
-            budget: input.budget,
-          })
-        : null;
+      const proposal =
+        conversation.store_id && reply.items?.length
+          ? await this.makeProposal(tx, actor, {
+              storeId: conversation.store_id,
+              items: reply.items,
+              budget,
+            })
+          : null;
       await tx.query(
         "INSERT INTO messages(conversation_id,role,content) VALUES($1,'USER',$2),($1,'ASSISTANT',$3)",
         [conversationId, input.message, reply.answer],
@@ -317,7 +314,19 @@ export class AiService {
         "INSERT INTO ai_tool_runs(conversation_id,actor_id,tool,input_hash,status,model_version) VALUES($1,$2,'chat',$3,'SUCCEEDED',$4)",
         [conversationId, actor.id, hash(input.message), reply.modelVersion ?? null],
       );
-      return { answer: reply.answer, sources, proposal, modelVersion: reply.modelVersion };
+      return {
+        answer: reply.answer,
+        sources,
+        proposal,
+        products: reply.products,
+        modelVersion: reply.modelVersion,
+        chooseStore: !conversation.store_id && reply.chooseStore === true,
+        purchases: history?.purchases,
+        guide: reply.guideIds?.flatMap((id) => {
+          const article = shopgoGuide.find((a) => a.id === id);
+          return article ? [{ id, title: article.title, link: article.link }] : [];
+        }),
+      };
     });
   }
 }

@@ -78,10 +78,11 @@ export class FulfillmentService {
     await storeAccess(this.db.pool, actor, storeId, ['PICKER', 'COUNTER', 'MANAGER']);
     const items = await rows(
       this.db.pool,
-      `SELECT o.* FROM orders o WHERE o.store_id=$1 AND ($3::text IS NULL OR o.status=$3) AND ($4::uuid IS NULL OR o.id>$4)
+      `SELECT o.* FROM orders o WHERE o.store_id=$1 AND ($3::text IS NULL OR o.status=$3)
+      AND ($4::uuid IS NULL OR (o.created_at,o.id)<(SELECT created_at,id FROM orders WHERE store_id=$1 AND id=$4))
       AND ($6::boolean OR EXISTS(SELECT 1 FROM store_memberships m WHERE m.user_id=$2 AND m.store_id=$1 AND (m.role='MANAGER' OR
       (m.role='COUNTER' AND o.status IN ('READY','COMPLETED')) OR (m.role='PICKER' AND (o.status='CONFIRMED' OR EXISTS(
-      SELECT 1 FROM picking_assignments a WHERE a.order_id=o.id AND a.picker_id=$2)))))) ORDER BY o.id LIMIT $5`,
+      SELECT 1 FROM picking_assignments a WHERE a.order_id=o.id AND a.picker_id=$2)))))) ORDER BY o.created_at DESC,o.id DESC LIMIT $5`,
       [
         storeId,
         actor.id,
@@ -108,7 +109,7 @@ export class FulfillmentService {
       if (!row.valid || row.revoked_at) fail('QR_EXPIRED', 'Mã nhận hàng hết hạn.', 410);
       state(row, ['READY']);
       const { valid, used_at, revoked_at, ...order } = row;
-      return orderView(tx, order);
+      return orderView(tx, order, true);
     });
   }
   command(
@@ -138,6 +139,20 @@ export class FulfillmentService {
         );
         expected(order, input.expectedVersion);
         let updated: any = order;
+        if (['ready', 'collection', 'handover'].includes(action)) {
+          const expiredLot = await one(
+            tx,
+            `SELECT ss.lot_code FROM order_items i JOIN store_skus ss ON ss.sku_id=i.sku_id AND ss.store_id=$2 JOIN stores st ON st.id=ss.store_id
+          WHERE i.order_id=$1 AND ss.lot_parent_id IS NOT NULL AND ss.expires_on<(now() AT TIME ZONE st.timezone)::date LIMIT 1`,
+            [orderId, storeId],
+          );
+          if (expiredLot)
+            fail(
+              'LOT_EXPIRED',
+              'Lô ' + expiredLot.lot_code + ' đã hết hạn. Vui lòng xử lý đơn trước khi giao.',
+              409,
+            );
+        }
         if (action === 'claim') {
           state(order, ['CONFIRMED']);
           await tx.query(
@@ -158,14 +173,26 @@ export class FulfillmentService {
             403,
           );
           if (action === 'pick') {
+            if (
+              await one(
+                tx,
+                "SELECT 1 FROM order_substitutions WHERE item_id=$1 AND status='PENDING'",
+                [input.itemId],
+              )
+            )
+              fail('SUBSTITUTION_PENDING', 'Vui lòng chờ khách trả lời hoặc rút đề xuất thay thế.');
             const item = must(
               await one(
                 tx,
-                'SELECT i.*,s.barcode FROM order_items i JOIN skus s ON s.id=i.sku_id WHERE i.id=$1 AND i.order_id=$2',
-                [input.itemId, orderId],
+                'SELECT i.*,s.barcode,ss.lot_code,coalesce(parent.barcode,parent.code) AS parent_barcode FROM order_items i JOIN skus s ON s.id=i.sku_id JOIN store_skus ss ON ss.sku_id=s.id AND ss.store_id=$3 LEFT JOIN skus parent ON parent.id=ss.lot_parent_id WHERE i.id=$1 AND i.order_id=$2',
+                [input.itemId, orderId, storeId],
               ),
             );
-            if (input.barcode !== (item.barcode ?? item.sku_code))
+            const matchesParentAndLot =
+              item.lot_code &&
+              input.barcode === item.parent_barcode &&
+              input.lotCode === item.lot_code;
+            if (input.barcode !== (item.barcode ?? item.sku_code) && !matchesParentAndLot)
               fail('BARCODE_MISMATCH', 'Mã hàng không khớp.', 422);
             if (input.pickedQuantity > item.quantity)
               fail('QUANTITY_EXCEEDED', 'Số lượng vượt dòng hàng.', 422);
@@ -183,12 +210,26 @@ export class FulfillmentService {
               pickedQuantity: input.pickedQuantity,
             });
           } else {
+            if (
+              await one(
+                tx,
+                "SELECT 1 FROM order_substitutions WHERE order_id=$1 AND status='PENDING'",
+                [orderId],
+              )
+            )
+              fail('SUBSTITUTION_PENDING', 'Còn đề xuất thay thế đang chờ khách trả lời.');
             const incomplete = await one(
               tx,
               'SELECT id FROM order_items WHERE order_id=$1 AND picked_quantity<>quantity LIMIT 1',
               [orderId],
             );
             if (incomplete) fail('PICKING_INCOMPLETE', 'Chưa soạn đủ hàng.');
+            for (const [index, bag] of (input.bags ?? []).entries()) {
+              await tx.query(
+                'INSERT INTO pickup_bags(order_id,position,kind,quantity,location) VALUES($1,$2,$3,$4,$5)',
+                [order.id, index, bag.kind, bag.quantity, bag.location],
+              );
+            }
             updated = await transition(
               tx,
               order,
@@ -204,11 +245,11 @@ export class FulfillmentService {
           const settlement = await paymentDetails(tx, order);
           if (settlement.cashPaid > 0)
             fail('CASH_ALREADY_COLLECTED', 'Đơn đã được ghi nhận tiền mặt.', 409);
-          if (settlement.onlineRetained < order.deposit_amount)
+          if (settlement.onlineRetained < settlement.requiredDeposit)
             fail('DEPOSIT_REQUIRED', 'Đơn chưa thanh toán đủ tiền đặt cọc.', 422);
           const outstanding = settlement.amountRemaining;
           if (
-            order.payment_method !== 'PAY_AT_PICKUP' ||
+            (order.payment_method !== 'PAY_AT_PICKUP' && order.checkout_total == null) ||
             outstanding <= 0 ||
             input.amount <= 0 ||
             outstanding !== input.amount
@@ -337,22 +378,34 @@ export class FulfillmentService {
               403,
             );
           const item = must(
-            await one(tx, 'SELECT quantity FROM order_items WHERE id=$1 AND order_id=$2', [
-              input.itemId,
-              orderId,
-            ]),
+            await one(
+              tx,
+              'SELECT i.quantity,i.sku_id,b.on_hand FROM order_items i JOIN inventory_balances b ON b.store_id=$3 AND b.sku_id=i.sku_id WHERE i.id=$1 AND i.order_id=$2',
+              [input.itemId, orderId, storeId],
+            ),
           );
           if (input.quantity > item.quantity)
             fail('QUANTITY_EXCEEDED', 'Số lượng báo lỗi vượt dòng hàng.', 422);
           await tx.query(
-            'INSERT INTO order_issues(order_id,item_id,actor_id,quantity,category,note) VALUES($1,$2,$3,$4,$5,$6)',
-            [orderId, input.itemId, actor.id, input.quantity, input.category, input.note],
+            'INSERT INTO order_issues(order_id,item_id,actor_id,quantity,category,note,sku_id,observed,counted,photo) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10)',
+            [
+              orderId,
+              input.itemId,
+              actor.id,
+              input.quantity,
+              input.category,
+              input.note,
+              item.sku_id,
+              item.on_hand,
+              input.counted ?? null,
+              input.photo ?? null,
+            ],
           );
           updated = await one(tx, 'UPDATE orders SET version=version+1 WHERE id=$1 RETURNING *', [
             orderId,
           ]);
         } else fail('UNKNOWN_ACTION', 'Thao tác không hỗ trợ.', 400);
-        return orderView(tx, updated);
+        return orderView(tx, updated, true);
       });
     });
   }

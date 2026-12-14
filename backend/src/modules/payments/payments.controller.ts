@@ -1,4 +1,5 @@
-import { Body, Controller, Headers, HttpCode, Inject, Param, Post, Req } from '@nestjs/common';
+import { Body, Controller, Headers, HttpCode, Inject, Param, Post, Req, Res } from '@nestjs/common';
+import type { Response } from 'express';
 import { ApiBearerAuth, ApiTags } from '@nestjs/swagger';
 import { z } from 'zod';
 import { Public } from '../auth/auth.guard';
@@ -42,6 +43,12 @@ export class PaymentsController {
       key,
       request.requestId,
     );
+  }
+  @Public()
+  @Post('payments/zalopay/callback')
+  async zaloPayCallback(@Body() body: unknown, @Res() response: Response) {
+    // ZaloPay requires top-level snake_case fields instead of ShopGo's API envelope.
+    response.status(200).json(await this.payments.zaloPayCallback(body));
   }
   @Public()
   @Post('webhooks/payments/:provider')

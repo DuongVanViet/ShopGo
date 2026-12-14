@@ -1,0 +1,101 @@
+name: shopgo-deploy
+
+x-backend: &backend
+  image: shopgo-deploy-backend
+  pull_policy: never
+  env_file:
+    - ${SHOPGO_RUNTIME_ENV:-./deploy/.env.deploy}
+  environment: &backend-environment
+    NODE_ENV: production
+    HOST: 0.0.0.0
+    PORT: 3001
+    DATABASE_URL: postgresql://shopgo:${SHOPGO_DB_PASSWORD:?Set SHOPGO_DB_PASSWORD}@postgres:5432/shopgo
+    AUTH_SECRET: ${AUTH_SECRET:?Set AUTH_SECRET}
+    ALLOWED_ORIGINS: ${SHOPGO_PUBLIC_ORIGIN:?Set SHOPGO_PUBLIC_ORIGIN}
+    TRUST_REVERSE_PROXY: 'true'
+    OTP_MODE: disabled
+    PAYMENT_MODE: ${PAYMENT_MODE:-disabled}
+    UPLOAD_DIR: /app/uploads
+
+services:
+  postgres:
+    image: postgres:17-alpine
+    environment:
+      POSTGRES_DB: shopgo
+      POSTGRES_USER: shopgo
+      POSTGRES_PASSWORD: ${SHOPGO_DB_PASSWORD:?Set SHOPGO_DB_PASSWORD}
+    volumes:
+      - postgres-data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD", "pg_isready", "-h", "127.0.0.1", "-U", "shopgo", "-d", "shopgo"]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+    restart: unless-stopped
+
+  migrate:
+    <<: *backend
+    command: ["node", "dist/database/migrate.js"]
+    depends_on:
+      postgres:
+        condition: service_healthy
+
+  backend:
+    <<: *backend
+    build: ./backend
+    volumes:
+      - uploads:/app/uploads
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+    healthcheck:
+      test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:3001/api/v1/health/ready').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"]
+      interval: 10s
+      timeout: 5s
+      retries: 6
+    restart: unless-stopped
+
+  worker:
+    <<: *backend
+    command: ["node", "dist/jobs/worker.js"]
+    environment:
+      <<: *backend-environment
+      NODE_EXTRA_CA_CERTS: ${SHOPGO_WORKER_EXTRA_CA_CERTS:-}
+    volumes:
+      - ./deploy/worker-ca:/run/shopgo-worker-ca:ro
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+    restart: unless-stopped
+
+  frontend:
+    build: ./frontend
+    environment:
+      BACKEND_URL: http://backend:3001
+    depends_on:
+      backend:
+        condition: service_healthy
+    restart: unless-stopped
+
+  gateway:
+    build: ./deploy
+    environment:
+      SHOPGO_SITE_ADDRESS: ${SHOPGO_SITE_ADDRESS:?Set SHOPGO_SITE_ADDRESS}
+    ports:
+      - "${SHOPGO_BIND_ADDRESS:-127.0.0.1}:${SHOPGO_HTTP_PORT:-80}:80"
+      - "${SHOPGO_BIND_ADDRESS:-127.0.0.1}:${SHOPGO_HTTPS_PORT:-443}:443"
+    volumes:
+      - caddy-data:/data
+      - caddy-config:/config
+    depends_on:
+      backend:
+        condition: service_healthy
+      frontend:
+        condition: service_started
+    restart: unless-stopped
+
+volumes:
+  postgres-data:
+  uploads:
+  caddy-data:
+  caddy-config:

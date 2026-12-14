@@ -711,7 +711,7 @@ html[data-theme='dark'] .auth-header-cta {
 
   .retail-header-action span,
   .retail-header .cart-button span,
-  .retail-header .account-button > span {
+  .retail-header .account-button > span:not(.account-avatar) {
     display: none;
   }
 
@@ -817,7 +817,6 @@ html[data-theme='dark'] .auth-header-cta {
   }
 
   .retail-header .retail-future-action,
-  .retail-header .retail-notification,
   .retail-header .theme-quick-toggle,
   .retail-header .register-button,
   .retail-header .header-actions > .icon-button:last-child {
@@ -915,5 +914,73 @@ html[data-theme='dark'] .auth-header-cta {
 @media (max-width: 360px) {
   .auth-header .brand-mark {
     display: none;
+  }
+}
+
+.compact-menu-trigger {
+  display: none;
+}
+.retail-header .account-button .account-avatar {
+  display: inline-grid;
+}
+.retail-header .account-button > span:not(.account-avatar) {
+  max-width: 12ch;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.compact-menu-actions {
+  display: grid;
+  gap: 4px;
+}
+.retail-header .cart-button b[data-empty='true'] {
+  display: none;
+}
+.retail-header .retail-nav-inner {
+  scrollbar-width: thin;
+}
+.retail-header .nav > a:hover {
+  background: var(--lime);
+  color: var(--green-dark);
+}
+
+@media (max-width: 960px) {
+  .retail-header .header-actions {
+    max-width: none;
+  }
+  .retail-header
+    .header-actions
+    :is(.retail-favorites-link, .register-button, .header-logout, .theme-quick-toggle) {
+    display: none;
+  }
+  .compact-menu-trigger {
+    display: grid;
+    place-items: center;
+    width: 42px;
+    height: 42px;
+    color: var(--ink);
+    border: 1px solid var(--line);
+    border-radius: 11px;
+    background: var(--white);
+  }
+}
+
+@media (max-width: 760px) {
+  .customer-header .retail-header-top.without-store-select {
+    grid-template-areas: 'brand actions' 'search search';
+  }
+  .retail-header .nav {
+    padding-inline: 0;
+    gap: 4px;
+  }
+  .retail-header .nav > a {
+    min-height: 42px;
+    font-size: 12px;
+  }
+  .retail-header .header-actions {
+    gap: 4px;
+  }
+  .retail-header .brand-copy small {
+    font-size: 10px;
   }
 }

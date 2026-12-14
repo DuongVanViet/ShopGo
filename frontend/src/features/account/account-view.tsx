@@ -2,8 +2,11 @@
 
 import { useEffect, useRef, useState, type ChangeEvent, type FormEvent } from 'react';
 import { useRouter } from 'next/navigation';
+import Link from 'next/link';
+import { isCustomerUser } from '@/lib/access';
 import {
   AtSign,
+  Bell,
   Camera,
   Check,
   LogOut,
@@ -172,6 +175,14 @@ function AccountSettings({ user }: { user: User }) {
           eyebrow="TÀI KHOẢN CỦA TÔI"
           title="Hồ sơ cá nhân"
           subtitle="Quản lý cách ShopGo hiển thị và liên hệ với bạn."
+          action={
+            isCustomerUser(shop.user) && (
+              <Link href="/thong-bao" className="button secondary small">
+                <Bell size={16} />
+                Thông báo của tôi
+              </Link>
+            )
+          }
         />
         <div className="account-layout">
           <aside className="panel account-summary-card">

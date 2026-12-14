@@ -1,4 +1,9 @@
 import { OrdersView } from '@/features/orders/orders-view';
-export default function Page() {
-  return <OrdersView />;
+export default async function Page({
+  searchParams,
+}: {
+  searchParams: Promise<{ status?: string | string[] }>;
+}) {
+  const completed = (await searchParams).status === 'COMPLETED';
+  return <OrdersView key={String(completed)} initialStatus={completed ? 'COMPLETED' : ''} />;
 }

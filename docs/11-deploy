@@ -1,0 +1,54 @@
+Bước 1 · Mỗi lần bật máy, mở Docker Desktop
+Đợi Docker Desktop báo Engine running. Sau đó mở PowerShell thứ nhất và chạy:
+cd C:\Users\vanvi\ShopGo
+docker compose --env-file deploy/.env.deploy -f compose.deploy.yml up -d --no-build
+Mở http://127.0.0.1:8080 để kiểm tra. Lệnh trên khởi động cả frontend, backend và worker, dùng lại tài khoản, sản phẩm và ảnh hiện có. Hôm nay bản này đang chạy rồi, bạn có thể bắt đầu từ bước 2.
+
+Bước 2 · Lấy link cho người khác truy cập
+Vì Cloudflare vừa trả 429, hãy chờ vài phút. Mở PowerShell thứ hai rồi chạy:
+& "C:\Program Files (x86)\cloudflared\cloudflared.exe" tunnel --url http://127.0.0.1:8080
+Khi thấy dòng dạng https://....trycloudflare.com, sao chép nguyên đường dẫn. Để cửa sổ PowerShell này mở trong lúc dùng. Cloudflare có thể cấp đường dẫn khác mỗi lần mở tunnel.
+
+
+Bước 3 · Gắn link mới vào ShopGo
+Quay lại PowerShell thứ nhất, chạy:
+notepad .\deploy\.env.deploy
+Tìm dòng SHOPGO_PUBLIC_ORIGIN= và thay phần sau dấu = bằng link HTTPS vừa sao chép. Nhấn Ctrl+S, đóng Notepad, rồi chạy:
+docker compose --env-file deploy/.env.deploy -f compose.deploy.yml up -d
+
+Bước 4 · Kiểm tra bằng điện thoại
+Tắt Wi-Fi trên điện thoại, bật 4G/5G và mở link Cloudflare. Nếu thấy trang chủ ShopGo, bạn có thể gửi chính link đó cho người khác. Trong suốt buổi dùng, giữ máy Windows có mạng, không để máy ngủ, giữ Docker Desktop và cửa sổ tunnel đang chạy.
+
+Khi muốn ngừng cho người khác truy cập, nhấn Ctrl+C ở PowerShell thứ hai. Nếu muốn tắt cả ShopGo, chạy lệnh sau ở PowerShell thứ nhất; dữ liệu vẫn được lưu:
+docker compose --env-file deploy/.env.deploy -f compose.deploy.yml stop
+
+Thanh toán qua ZaloPay
+
+1. Đăng ký tài khoản merchant tại https://mc.zalopay.vn/user-register và liên hệ ZaloPay để nhận App ID, Key1, Key2 cho môi trường thử nghiệm. Sau nghiệm thu, dùng bộ khóa production do ZaloPay cấp để thu tiền thật. ShopGo dùng chung một tài khoản merchant cho các cửa hàng.
+   Quy trình của ZaloPay: https://docs.zalopay.vn/vi/docs/developer-tools/integration-guide/
+
+2. Trong deploy/.env.deploy, đặt các biến sau. Thay nội dung giữa dấu < > bằng giá trị thực tế. Giữ khóa trong file cấu hình máy chủ.
+
+PAYMENT_MODE=zalopay
+ZALOPAY_ENV=sandbox
+ZALOPAY_APP_ID=<App ID>
+ZALOPAY_KEY1=<khóa ký yêu cầu>
+ZALOPAY_KEY2=<khóa xác minh callback>
+SHOPGO_PUBLIC_ORIGIN=https://<tên-miền-web>
+
+3. SHOPGO_PUBLIC_ORIGIN là địa chỉ HTTPS mà khách dùng để mở ShopGo, cổng 443, không có dấu / cuối. Backend gửi callback_url với từng giao dịch. Đường dẫn nhận kết quả là /api/v1/payments/zalopay/callback. Trên máy cá nhân, giữ Docker, worker và tunnel chạy trong lúc thanh toán. Dùng tên miền HTTPS cố định cho production để callback và liên kết quay lại từ các đơn đang mở vẫn hoạt động.
+
+4. Tại C:\Users\vanvi\ShopGo, chạy hai lệnh sau. Compose cập nhật bảng thanh toán qua dịch vụ migrate.
+
+docker compose --env-file deploy/.env.deploy -f compose.deploy.yml up -d --build
+docker compose --env-file deploy/.env.deploy -f compose.deploy.yml ps -a
+
+5. Ở bản thử, đặt một đơn cọc 15% và một đơn thanh toán đủ. Từ chi tiết đơn, bấm Tiếp tục thanh toán, mở ZaloPay thử nghiệm và hoàn tất bằng phương tiện thanh toán sandbox của ZaloPay. Kiểm tra trạng thái Đã xác nhận, số tiền đã thu và phần còn lại tại quầy. Thử đóng màn hình ZaloPay rồi mở lại đơn. Worker tra cứu các phiên đang chờ mỗi phút. Phiên mới cần ít nhất 5 phút giữ hàng theo quy định thời hạn tối thiểu của ZaloPay.
+
+6. Khi ZaloPay cấp quyền thu tiền, dùng ZALOPAY_ENV=production cùng App ID, Key1, Key2 production rồi chạy lại lệnh up. Tách dữ liệu thử khỏi dữ liệu kinh doanh. Nếu đơn đã hủy hoặc hết hạn mà có tiền về, ShopGo ghi nhận yêu cầu hoàn. Người phụ trách đối soát và thực hiện hoàn trên cổng merchant ZaloPay; phiên bản này chưa tự chuyển tiền hoàn hoặc đồng bộ kết quả hoàn từ cổng merchant.
+
+Nếu checkout báo ShopGo tạm thời chưa nhận thanh toán online, kiểm tra backend đang chạy bằng lệnh sau. Lệnh chỉ in chế độ và tên các biến còn thiếu.
+
+docker compose --env-file deploy/.env.deploy -f compose.deploy.yml exec -T backend node -e "console.log('mode='+process.env.PAYMENT_MODE, 'missing='+['ZALOPAY_APP_ID','ZALOPAY_KEY1','ZALOPAY_KEY2'].filter(k=>!process.env[k]).join(','))"
+
+Kết quả mode=disabled nghĩa là đơn cần thanh toán chưa thể đặt. Khi đã có đủ khóa, mở deploy/.env.deploy, bỏ dấu # trước năm dòng cấu hình ZaloPay, điền khóa đúng môi trường rồi chạy lại bước 4. Khi kết quả là mode=zalopay và missing= trống, lấy lại báo giá để mở phiên thanh toán.

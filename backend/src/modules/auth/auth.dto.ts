@@ -1,4 +1,5 @@
 import { z } from 'zod';
+import { uuid } from '../../common/validation';
 
 export function normalizePhone(value: string): string {
   const clean = value.trim().replace(/[\s().-]/g, '');
@@ -16,6 +17,9 @@ export const passwordSchema = z
   .string()
   .min(12, 'Mật khẩu cần ít nhất 12 ký tự.')
   .max(128, 'Mật khẩu tối đa 128 ký tự.');
+export const emailVerificationSchema = z
+  .object({ challengeId: uuid, code: z.string().regex(/^\d{6}$/) })
+  .strict();
 export const addressSchema = z
   .object({
     street: z.string().trim().min(3).max(250),
@@ -41,6 +45,7 @@ export const registerSchema = z.discriminatedUnion('accountType', [
       phone: phoneSchema.optional(),
       email: emailSchema.optional(),
       password: passwordSchema,
+      emailVerification: emailVerificationSchema.optional(),
     })
     .strict()
     .refine((input) => !!input.phone || !!input.email, {
@@ -54,13 +59,14 @@ export const registerSchema = z.discriminatedUnion('accountType', [
       phone: phoneSchema,
       email: emailSchema,
       password: passwordSchema,
+      emailVerification: emailVerificationSchema.optional(),
       address: addressSchema,
       location: locationSchema,
     })
     .strict(),
 ]);
 export const loginSchema = z
-  .object({ identifier: z.string().trim().min(3).max(254), password: z.string().min(1).max(128) })
+  .object({ identifier: z.union([emailSchema, phoneSchema]), password: z.string().min(1).max(128) })
   .strict();
 export const updateProfileSchema = z
   .object({

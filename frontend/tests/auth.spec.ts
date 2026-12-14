@@ -1,5 +1,50 @@
 import { test, expect } from '@playwright/test';
 
+test('registration reports email downtime before the map and recovers without losing input', async ({
+  page,
+}) => {
+  let available = false;
+  await page.route('**/api/v1/auth/registration-options', (route) =>
+    route.fulfill({ json: { data: { emailRegistrationAvailable: available } } }),
+  );
+  await page.route('https://tile.openstreetmap.org/**', (route) => route.abort());
+  await page.goto('/register');
+  await page.getByRole('button', { name: 'Dùng email' }).click();
+  await expect(
+    page.getByText('Bạn có thể đăng ký bằng số điện thoại.', { exact: false }),
+  ).toBeVisible();
+  await page.getByRole('button', { name: 'Dùng số điện thoại' }).click();
+  await expect(page.getByRole('button', { name: 'Đăng ký tài khoản' })).toBeEnabled();
+
+  await page.getByRole('button', { name: /Người bán \/ cửa hàng/ }).click();
+  const next = page.getByRole('button', { name: 'Tiếp tục: địa chỉ & bản đồ' });
+  await expect(page.getByText(/Đăng ký cửa hàng tạm thời gián đoạn/)).toBeVisible();
+  await expect(next).toBeDisabled();
+  const storeName = page.getByLabel('Tên cửa hàng', { exact: true });
+  await storeName.fill('Quán thử nghiệm');
+  available = true;
+  await page.getByRole('button', { name: 'Kiểm tra lại' }).click();
+  await expect(next).toBeEnabled();
+  await expect(storeName).toHaveValue('Quán thử nghiệm');
+  await page.getByLabel('Số điện thoại', { exact: true }).fill('0901234567');
+  await page.getByLabel('Email', { exact: true }).fill('seller@example.test');
+  await page.getByLabel('Mật khẩu', { exact: true }).fill('ShopGo-test-passphrase');
+  await next.click();
+  await page.getByText('Nhập tọa độ cụ thể', { exact: true }).click();
+  const pin = page.getByRole('button', { name: 'Đặt ghim theo tọa độ' });
+  const coordinateError = page.getByText(/Nhập vĩ độ từ/);
+  await pin.click();
+  await expect(coordinateError).toBeVisible();
+  await page.getByLabel('Vĩ độ', { exact: true }).fill('21,474785');
+  await page.getByLabel('Kinh độ', { exact: true }).fill('105.918054');
+  await expect(coordinateError).toHaveCount(0);
+  await pin.click();
+  await expect(page.locator('.location-result strong')).toHaveText('21.474785, 105.918054');
+  const confirm = page.getByRole('checkbox', { name: /Tôi đã kiểm tra ghim/ });
+  await confirm.check();
+  await expect(confirm).toHaveCSS('width', '20px');
+});
+
 test('authentication pages use a focused header without shopping controls', async ({ page }) => {
   await page.setViewportSize({ width: 1440, height: 900 });
   await page.goto('/login');
@@ -12,6 +57,8 @@ test('authentication pages use a focused header without shopping controls', asyn
   await expect(page.getByRole('link', { name: 'Yêu thích', exact: true })).toHaveCount(0);
   await expect(page.getByRole('navigation', { name: 'Điều hướng chính' })).toHaveCount(0);
   await expect(page.locator('footer')).toHaveCount(0);
+  await expect(page.getByText(/Nhân viên cửa hàng đăng nhập/)).toHaveCount(0);
+  await expect(page.getByRole('button', { name: 'Dùng tài khoản mẫu' })).toHaveCount(0);
 
   await page.getByRole('link', { name: 'Tạo tài khoản', exact: true }).click();
   await expect(page).toHaveURL(/\/register$/);
@@ -19,6 +66,73 @@ test('authentication pages use a focused header without shopping controls', asyn
     page.getByRole('banner').getByRole('link', { name: 'Đăng nhập', exact: true }),
   ).toBeVisible();
 });
+
+test('incorrect login details show a concise error and clear when edited', async ({ page }) => {
+  await page.route('**/api/v1/auth/login', (route) =>
+    route.fulfill({
+      status: 401,
+      json: {
+        error: { code: 'INVALID_CREDENTIALS', message: 'Thông tin đăng nhập không đúng.' },
+        meta: { requestId: 'test-login-request-id' },
+      },
+    }),
+  );
+  await page.goto('/login');
+  const panel = page.locator('.auth-form-panel');
+  const identifier = panel.getByLabel('Số điện thoại hoặc email', { exact: true });
+  const password = panel.getByLabel('Mật khẩu', { exact: true });
+  await identifier.fill('buyer@example.test');
+  await password.fill('sai-mat-khau');
+  await panel.getByRole('button', { name: 'Đăng nhập tài khoản' }).click();
+  await expect(panel.getByRole('alert')).toHaveText(
+    'Số điện thoại, email hoặc mật khẩu chưa đúng.',
+  );
+  await expect(panel.getByText('test-login-request-id')).toHaveCount(0);
+  await expect(password).toHaveAttribute('aria-invalid', 'true');
+  await expect(panel.getByRole('link', { name: 'Quên mật khẩu?' })).toHaveAttribute(
+    'href',
+    '/quen-mat-khau',
+  );
+  await password.fill('mat-khau-moi');
+  await expect(panel.getByRole('alert')).toHaveCount(0);
+  await expect(password).not.toHaveAttribute('aria-invalid', 'true');
+});
+
+for (const flow of ['password login', 'email code login', 'password reset'] as const) {
+  test(`unregistered contact can be corrected during ${flow}`, async ({ page }) => {
+    const emailCode = flow === 'email code login';
+    const reset = flow === 'password reset';
+    const endpoint = reset ? 'password-reset/request' : emailCode ? 'email-otp/request' : 'login';
+    const message = (reset ? 'Số điện thoại này' : 'Email này') + ' chưa được đăng ký trên ShopGo.';
+    await page.route(`**/api/v1/auth/${endpoint}`, (route) =>
+      route.fulfill({ status: 404, json: { error: { code: 'ACCOUNT_NOT_REGISTERED', message } } }),
+    );
+    await page.goto(reset ? '/quen-mat-khau' : '/login');
+    const panel = page.locator('.auth-form-panel');
+    if (emailCode) await panel.getByRole('button', { name: 'Đăng nhập bằng mã email' }).click();
+    const identifier = panel.getByLabel(
+      emailCode ? 'Email đã đăng ký' : 'Số điện thoại hoặc email',
+      {
+        exact: true,
+      },
+    );
+    const destination = reset ? '0900000199' : 'missing@example.test';
+    await identifier.fill(destination);
+    if (flow === 'password login')
+      await panel.getByLabel('Mật khẩu', { exact: true }).fill('test-password');
+    await panel
+      .getByRole('button', {
+        name: reset ? 'Gửi mã xác minh' : emailCode ? 'Gửi mã qua email' : 'Đăng nhập tài khoản',
+        exact: true,
+      })
+      .click();
+    await expect(panel.getByRole('alert')).toContainText(message);
+    await expect(identifier).toHaveValue(destination);
+    await expect(panel.locator('input[autocomplete="one-time-code"]')).toHaveCount(0);
+    await identifier.fill('');
+    await expect(panel.getByRole('alert')).toHaveCount(0);
+  });
+}
 
 test('login and registration pages work on mobile without exposing map by default', async ({
   page,
@@ -61,7 +175,9 @@ test('user can register by email then log in with password', async ({ page }) =>
   await page.getByLabel('Số điện thoại hoặc email', { exact: true }).fill(email.toUpperCase());
   await page.getByLabel('Mật khẩu', { exact: true }).fill('wrong-password');
   await page.getByRole('button', { name: 'Đăng nhập tài khoản', exact: true }).click();
-  await expect(page.locator('.error-box')).toContainText('mật khẩu không đúng');
+  await expect(page.locator('.auth-form-panel').getByRole('alert')).toHaveText(
+    'Số điện thoại, email hoặc mật khẩu chưa đúng.',
+  );
   await page.getByLabel('Mật khẩu', { exact: true }).fill(password);
   await page.getByRole('button', { name: 'Đăng nhập tài khoản', exact: true }).click();
   await expect(page).toHaveURL(/\/$/);

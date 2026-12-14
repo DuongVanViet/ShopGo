@@ -1,7 +1,7 @@
 import { expect, test } from '@playwright/test';
 import { choosePickupStore } from './store-picker';
 
-test('a late quote cannot place an order at the previous store, and slow order chat opens', async ({
+test('store changes discard late assistant proposals and checkout quotes, and slow order chat opens', async ({
   page,
   request,
   baseURL,
@@ -36,6 +36,39 @@ test('a late quote cannot place an order at the previous store, and slow order c
   await page.getByRole('button', { name: 'Đăng nhập tài khoản' }).click();
   await expect(page).toHaveURL(/\/$/);
   await choosePickupStore(page, a.name);
+  await page.locator('a[href="/huong-dan"]').first().click();
+  await page.locator('a[href="/tro-ly"]').click();
+  const product = page.getByRole('combobox', { name: 'Sản phẩm', exact: true });
+  await expect(product.locator('option').nth(1)).toBeAttached();
+  await product.selectOption({ index: 1 });
+  await page.getByRole('button', { name: 'Thêm vào danh sách' }).click();
+  const assistantHold = Promise.withResolvers<void>(),
+    assistantReady = Promise.withResolvers<number>();
+  await page.route(
+    '**/api/v1/assistant/proposals',
+    async (route) => {
+      const response = await route.fetch();
+      assistantReady.resolve(response.status());
+      await assistantHold.promise;
+      await route.fulfill({ response });
+    },
+    { times: 1 },
+  );
+  await page.getByRole('button', { name: 'Kiểm tra danh sách & ngân sách' }).click();
+  expect(await assistantReady.promise).toBe(201);
+  const released = page.waitForEvent('requestfinished', (req) =>
+    req.url().endsWith('/assistant/proposals'),
+  );
+  try {
+    await choosePickupStore(page, b.name);
+    await expect(page.getByTestId('customer-store-select')).toContainText(b.name);
+  } finally {
+    assistantHold.resolve();
+  }
+  await released;
+  await expect(page.getByRole('button', { name: 'Xác nhận thêm vào giỏ' })).toHaveCount(0);
+  await expect(page.getByRole('button', { name: 'Kiểm tra danh sách & ngân sách' })).toBeDisabled();
+  await choosePickupStore(page, a.name);
   await page.getByRole('link', { name: /Giỏ hàng/ }).click();
   await page.getByRole('link', { name: 'Tiếp tục đặt hàng' }).click();
   await page.locator('input[name=slot]').first().check();
@@ -53,6 +86,9 @@ test('a late quote cannot place an order at the previous store, and slow order c
   );
   await page.getByRole('button', { name: 'Xem tổng thanh toán' }).click();
   await ready.promise;
+  const oldResponse = page.waitForEvent('requestfinished', (req) =>
+    req.url().endsWith('/checkout/quotes'),
+  );
   try {
     await choosePickupStore(page, b.name);
     await expect(page.locator('.retail-store-choice strong')).toHaveText(b.name);
@@ -60,6 +96,7 @@ test('a late quote cannot place an order at the previous store, and slow order c
   } finally {
     hold.resolve();
   }
+  await oldResponse;
   const submit = page.getByRole('button', { name: /Đặt đơn & tiếp tục/ });
   await expect(submit).toHaveCount(0);
   await page.locator('input[name=slot]').first().check();
@@ -73,13 +110,18 @@ test('a late quote cannot place an order at the previous store, and slow order c
   const order = (await response.json()).data;
   expect(order.storeId).toBe(b.id);
   await expect(page).toHaveURL(new RegExp(`/don-hang/${order.id}$`));
-  const history = `**/api/v1/chat/orders/${order.id}/messages?**`;
-  await page.route(history, async (route) => {
-    await new Promise((resolve) => setTimeout(resolve, 4500));
-    await route.continue();
-  });
+  let historyRequests = 0;
+  await page.route(
+    (url) => url.pathname === `/api/v1/chat/orders/${order.id}/messages`,
+    async (route) => {
+      historyRequests++;
+      await new Promise((resolve) => setTimeout(resolve, 4500));
+      await route.continue();
+    },
+  );
   await page.getByRole('link', { name: 'Chat với cửa hàng' }).click();
   await expect(page.getByRole('textbox', { name: 'Nội dung tin nhắn' })).toBeVisible({
     timeout: 12000,
   });
+  expect(historyRequests).toBe(1);
 });

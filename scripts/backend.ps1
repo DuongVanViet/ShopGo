@@ -12,7 +12,7 @@ try {
     'dev' { & npm.cmd run start:dev }
     'migrate' { & npm.cmd run db:migrate }
     'seed' { & npm.cmd run db:seed }
-    'worker' { & npm.cmd run worker }
+    'worker' { & (Join-Path $PSScriptRoot 'backend.cmd') worker }
     'test' { & npm.cmd test }
   }
   if ($LASTEXITCODE -ne 0) { throw "Backend task '$Task' failed ($LASTEXITCODE)." }

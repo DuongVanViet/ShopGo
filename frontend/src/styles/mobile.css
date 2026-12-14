@@ -1,0 +1,184 @@
+/* Shared small-screen adjustments, after the feature styles. */
+@media (max-width: 760px) {
+  .container > *,
+  .checkout-grid > *,
+  .workspace-layout > *,
+  .account-layout > * {
+    min-width: 0;
+  }
+
+  .retail-nav-inner,
+  .retail-header .nav {
+    min-width: 0;
+  }
+
+  .retail-header .nav {
+    overflow-x: auto;
+    overscroll-behavior-inline: contain;
+    scrollbar-width: thin;
+  }
+
+  .retail-header .nav > a {
+    flex: 0 0 auto;
+    min-height: 44px;
+    white-space: nowrap;
+  }
+
+  /* Sixteen-pixel fields avoid automatic input zoom on iOS. */
+  input:not([type='checkbox']):not([type='radio']):not([type='range']),
+  select,
+  textarea,
+  .retail-global-search input,
+  .retail-global-search select,
+  .store-picker-search input[type='search'] {
+    font-size: 16px;
+  }
+
+  .page-title,
+  .panel-heading {
+    flex-wrap: wrap;
+    gap: 12px;
+  }
+
+  .page-title > div,
+  .panel-heading > div {
+    min-width: 0;
+    overflow-wrap: anywhere;
+  }
+
+  .button {
+    min-height: 44px;
+    white-space: normal;
+  }
+
+  .table-wrap {
+    max-width: 100%;
+    overflow-x: auto;
+    overscroll-behavior-inline: contain;
+  }
+
+  .modal {
+    width: min(560px, calc(100% - 24px));
+    max-width: calc(100% - 24px);
+    max-height: calc(100dvh - 24px);
+    overflow-y: auto;
+    padding: 18px;
+    overflow-wrap: anywhere;
+  }
+
+  .modal-heading {
+    align-items: flex-start;
+    gap: 12px;
+  }
+
+  .modal-heading .icon-button {
+    flex: 0 0 auto;
+    width: 44px;
+    height: 44px;
+  }
+
+  .compact-menu-actions a,
+  .compact-menu-actions button {
+    min-height: 44px;
+    overflow-wrap: anywhere;
+  }
+
+  .retail-footer-inner {
+    flex-direction: column;
+    gap: 16px;
+    padding-block: 24px;
+    text-align: center;
+  }
+
+  .retail-footer-inner > a:last-child {
+    margin-left: 0;
+  }
+}
+
+@media (max-width: 480px) {
+  .retail-header .brand {
+    gap: 6px;
+  }
+
+  .retail-header .brand-mark {
+    width: 32px;
+    height: 34px;
+  }
+
+  .retail-header .brand-copy strong {
+    font-size: 20px;
+  }
+
+  .retail-header .brand-copy small {
+    font-size: 9px;
+  }
+
+  .retail-header .header-actions {
+    gap: 2px;
+  }
+
+  .retail-header .cart-button,
+  .retail-header .account-button {
+    padding-inline: 6px;
+  }
+
+  /* Notifications remain available from the compact menu. */
+  .customer-header .header-actions .retail-notification {
+    display: none;
+  }
+
+  .retail-global-search {
+    grid-template-columns: minmax(0, 0.8fr) minmax(0, 1fr) 44px;
+  }
+
+  .shopgo-retail-product-card .product-name {
+    font-size: 14px;
+  }
+
+  .shopgo-retail-product-card .product-info {
+    padding: 10px 8px;
+  }
+
+  .shopgo-retail-product-card .product-bottom > strong {
+    font-size: 14px;
+    overflow-wrap: anywhere;
+  }
+
+  .product-card-seller {
+    font-size: 11px;
+  }
+
+  .retail-cart-line {
+    grid-template-columns: 22px 56px minmax(0, 1fr) 32px;
+    gap: 6px;
+  }
+
+  .retail-cart-art {
+    width: 56px;
+    height: 56px;
+  }
+
+  .retail-cart-copy {
+    overflow-wrap: anywhere;
+  }
+
+  .retail-cart-quantity {
+    min-width: 0;
+    height: 46px;
+  }
+
+  .retail-cart-quantity button {
+    width: 36px;
+    height: 44px;
+  }
+
+  .retail-remove-button {
+    min-height: 44px;
+  }
+
+  .toast {
+    max-width: calc(100% - 24px);
+    bottom: calc(76px + env(safe-area-inset-bottom, 0px));
+    overflow-wrap: anywhere;
+  }
+}

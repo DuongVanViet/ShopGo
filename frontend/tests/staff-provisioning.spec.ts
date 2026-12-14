@@ -224,9 +224,36 @@ test('system admin can open seller operations and provision a manager', async ({
   });
   await login(page, 'admin@example.test');
   await expect(page).toHaveURL(/\/he-thong$/);
+  const entries = Array.from({ length: 100 }, (_, n) => ({
+    ...store,
+    id: '71000000-0000-4000-b000-' + String(n + 1).padStart(12, '0'),
+    name: 'Chi nhánh ' + (n + 1),
+  })).concat(store);
+  await page.route('**/api/v1/stores?*', (route) => {
+    const params = new URL(route.request().url()).searchParams;
+    const found = entries.filter((s) => (s.name + ' ' + s.address).includes(params.get('q') ?? ''));
+    const offset = found.findIndex((s) => s.id === params.get('cursor')) + 1;
+    const result = found.slice(offset, offset + Number(params.get('limit')));
+    return route.fulfill({
+      json: {
+        data: {
+          items: result,
+          nextCursor: offset + result.length < found.length ? result.at(-1)?.id : null,
+        },
+      },
+    });
+  });
+  const search = page.getByRole('searchbox', { name: 'Tìm cửa hàng theo tên hoặc địa chỉ' });
+  await search.fill('Minh An');
+  await expect(page.getByRole('option', { name: store.name })).toHaveCount(1);
+  await search.fill('');
+  for (let n = 0; n < 5; n++)
+    await page.getByRole('button', { name: 'Trang cửa hàng sau' }).click();
   await page
     .getByLabel('Chọn cửa hàng quản trị', { exact: true })
     .selectOption({ value: store.id });
+  await page.getByRole('button', { name: 'Trang cửa hàng trước' }).click();
+  await expect(page.getByLabel('Chọn cửa hàng quản trị', { exact: true })).toHaveValue(store.id);
   await page.getByRole('link', { name: 'Quản lý cửa hàng', exact: true }).click();
   await expect(page).toHaveURL(/\/quan-ly$/);
   await expect(
@@ -234,6 +261,25 @@ test('system admin can open seller operations and provision a manager', async ({
   ).toBeVisible();
   await page.getByRole('button', { name: 'Nhân viên', exact: true }).click();
   await expect(page.getByRole('option', { name: 'Quản lý cửa hàng', exact: true })).toHaveCount(1);
+  await page.route('**/api/v1/stores/*/orders?*', (route) => {
+    const second = new URL(route.request().url()).searchParams.has('cursor');
+    const item = {
+      id: second ? 'oldest' : 'latest',
+      code: second ? 'SG-OLDEST' : 'SG-LATEST',
+      createdAt: '2026-11-25T12:00:00Z',
+      status: 'COMPLETED',
+      total: 10000,
+    };
+    return route.fulfill({
+      json: { data: { items: [item], nextCursor: second ? null : item.id } },
+    });
+  });
+  await page.getByRole('button', { name: 'Đơn hàng', exact: true }).click();
+  await expect(page.getByRole('cell', { name: 'SG-LATEST' })).toBeVisible();
+  await page.getByRole('button', { name: 'Trang sau', exact: true }).click();
+  await expect(page.getByRole('cell', { name: 'SG-OLDEST' })).toBeVisible();
+  await page.getByRole('button', { name: 'Trang trước', exact: true }).click();
+  await expect(page.getByRole('cell', { name: 'SG-LATEST' })).toBeVisible();
 });
 
 test('provisioned picker signs in and is routed to the picking workspace', async ({ page }) => {

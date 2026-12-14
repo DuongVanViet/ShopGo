@@ -151,6 +151,34 @@ async function mockCatalog(page: Page) {
   };
 }
 
+test('empty stock disables only the cart action and lot offers open their purchase options', async ({
+  page,
+}) => {
+  await mockCatalog(page);
+  const empty = { ...offers[0], available: 0 };
+  const lot = { ...offers[1], available: 0, hasLots: true };
+  await page.route('**/api/v1/products?**', (route) =>
+    route.fulfill({ json: { data: { items: [empty, lot], nextCursor: null } } }),
+  );
+  await page.goto('/');
+  const cards = page.locator('.product-card');
+  const emptyCard = cards.filter({ hasText: empty.store.name });
+  await expect(emptyCard).toContainText('Còn 0 gói');
+  await expect(
+    emptyCard.getByRole('button', { name: `Thêm ${empty.name}`, exact: true }),
+  ).toBeDisabled();
+  await expect(
+    emptyCard.getByRole('button', { name: `Thêm vào yêu thích ${empty.name}` }),
+  ).toBeEnabled();
+  await cards
+    .filter({ hasText: lot.store.name })
+    .getByRole('button', { name: `Chọn lô ${lot.name}` })
+    .click();
+  await expect(
+    page.getByRole('dialog').getByRole('button', { name: 'Xem lô và giá' }),
+  ).toBeVisible();
+});
+
 test('shopping cards open store selection, focus their sections and link to customer pages', async ({
   page,
 }) => {
@@ -219,9 +247,15 @@ test('customer browses every store and enters the store that owns a selected pro
   await expect(allStoreCards.filter({ hasText: stores[0].name })).toHaveCount(1);
   const storeBCard = allStoreCards.filter({ hasText: stores[1].name });
   await expect(storeBCard).toHaveCount(1);
-  await expect(page.getByRole('button', { name: `Thêm ${productName}`, exact: true })).toHaveCount(
-    0,
-  );
+  const actions = storeBCard.getByRole('group', { name: `Thao tác với ${productName}` });
+  await expect(actions.getByRole('button')).toHaveCount(2);
+  await expect(storeBCard).toContainText('Còn 5 gói');
+  await expect(storeBCard).not.toContainText(offers[1].code);
+  await expect(storeBCard).not.toContainText(stores[1].address);
+  const widths = await actions
+    .getByRole('button')
+    .evaluateAll((buttons) => buttons.map((b) => b.getBoundingClientRect().width));
+  expect(widths[0] / (widths[0] + widths[1])).toBeCloseTo(0.4, 2);
   expect(requests.globalRequests()).toBeGreaterThan(0);
 
   const scope = page.getByRole('group', { name: 'Phạm vi tìm kiếm', exact: true });
@@ -298,6 +332,16 @@ test('customer browses every store and enters the store that owns a selected pro
   await page.reload();
   await expect.poll(requests.storeBLookups).toBeGreaterThan(1);
   await expect(page.locator('.product-card').filter({ hasText: stores[1].name })).toHaveCount(2);
+
+  await storeSelect.click();
+  await page.getByRole('button', { name: 'Xem tất cả cửa hàng', exact: true }).click();
+  await storeBCard.getByRole('button', { name: `Thêm ${productName}`, exact: true }).click();
+  await expect(storeSelect).toContainText(stores[1].name);
+  await expect(page.getByTestId('cart-count')).toHaveText('2');
+  await expect(scope.getByRole('button', { name: /Toàn ShopGo/ })).toHaveAttribute(
+    'aria-pressed',
+    'true',
+  );
 
   const viewport = await page.evaluate(() => ({
     documentWidth: document.documentElement.scrollWidth,
